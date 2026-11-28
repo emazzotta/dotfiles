@@ -1,20 +1,33 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from macbridge import TOOL_DIRS
 
 PROGRAM = "agent-desktop"
 MAX_PROMPT_LINE = 100
+PLAN_COMMAND = "plan"
+PLAN_DIR_VARIABLE = "AGENT_DESKTOP_PLAN_DIR"
+DEFAULT_PLAN_DIR = "/tmp/opencode/agent-desktop-plans"
+DIGEST_PATTERN = re.compile(r"[0-9a-f]{16}")
+PLAN_KEYS = {"headed", "steps"}
+MAX_PLAN_STEPS = 64
+PLAN_SHAPE = f'plan must be {{"headed": bool, "steps": [1 to {MAX_PLAN_STEPS} batch entries]}}'
 USAGE = (
     "Usage: agent-desktop-bridge < arguments\n\n"
     "Reads one shell-quoted line of agent-desktop arguments from stdin,\n"
-    f"at most {MAX_PROMPT_LINE} characters, and runs agent-desktop with them."
+    f"at most {MAX_PROMPT_LINE} characters, and runs agent-desktop with them.\n"
+    "The line 'plan <digest>' runs the staged plan whose sha256 starts with\n"
+    "that 16-character digest as one batch that stops on the first error."
 )
 
 
@@ -38,12 +51,52 @@ def parse_body(body: str) -> list[str]:
         raise InvalidBodyError(str(error)) from error
 
 
+def is_valid_plan(plan: Any) -> bool:
+    if not isinstance(plan, dict) or set(plan) != PLAN_KEYS:
+        return False
+    steps = plan["steps"]
+    return (
+        isinstance(plan["headed"], bool)
+        and isinstance(steps, list)
+        and 1 <= len(steps) <= MAX_PLAN_STEPS
+        and all(isinstance(step, dict) for step in steps)
+    )
+
+
+def load_plan(digest: str, plan_dir: Path) -> dict:
+    if not DIGEST_PATTERN.fullmatch(digest):
+        raise InvalidBodyError("plan digest must be 16 lowercase hex characters")
+    try:
+        raw = (plan_dir / f"{digest}.json").read_bytes()
+    except OSError as error:
+        raise InvalidBodyError(f"no plan {digest}: {error.strerror}") from error
+    if not hashlib.sha256(raw).hexdigest().startswith(digest):
+        raise InvalidBodyError(f"plan {digest} does not match its digest")
+    try:
+        plan = json.loads(raw)
+    except ValueError as error:
+        raise InvalidBodyError(PLAN_SHAPE) from error
+    if not is_valid_plan(plan):
+        raise InvalidBodyError(PLAN_SHAPE)
+    return plan
+
+
+def build_arguments(args: list[str]) -> list[str]:
+    if args[0] != PLAN_COMMAND:
+        return args
+    if len(args) != 2:
+        raise InvalidBodyError("usage: plan <digest>")
+    plan = load_plan(args[1], Path(os.environ.get(PLAN_DIR_VARIABLE, DEFAULT_PLAN_DIR)))
+    steps = json.dumps(plan["steps"], separators=(",", ":"))
+    return [*(["--headed"] if plan["headed"] else []), "batch", steps, "--stop-on-error"]
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] in (["--help"], ["-h"]):
         print(USAGE)
         return 0
     try:
-        args = parse_body(sys.stdin.read())
+        args = build_arguments(parse_body(sys.stdin.read()))
     except InvalidBodyError as error:
         print(error, file=sys.stderr)
         return 1
