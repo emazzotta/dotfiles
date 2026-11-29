@@ -459,6 +459,34 @@ class TestKeyguard:
 
         assert candidates == []
 
+    def should_list_the_keys_once_per_shell(self, complete, mock, tmp_path):
+        calls = tmp_path / "calls"
+        mock("keyguard", f'[ "$1" = list ] && echo list >> "{calls}" && printf "%s\\n" API_KEY QF_LICENSE')
+
+        candidates = complete("_keyguard", "keyguard", "get", "QF", times=3)
+
+        assert candidates == ["QF_LICENSE"]
+        assert calls.read_text() == "list\n"
+
+    @pytest.mark.parametrize("refusal", ["exit 1", "true"])
+    def should_not_ask_again_right_after_a_refused_fingerprint(self, complete, mock, tmp_path, refusal):
+        calls = tmp_path / "calls"
+        mock("keyguard", f'[ "$1" = list ] && echo list >> "{calls}"; {refusal}')
+
+        candidates = complete("_keyguard", "keyguard", "get", "QF", times=5)
+
+        assert candidates == []
+        assert calls.read_text() == "list\n"
+
+    @pytest.mark.parametrize("words", [("set", "API_KEY", ""), ("get", "-"), ("import", "")])
+    def should_not_list_the_keys_where_no_key_goes(self, complete, mock, tmp_path, words):
+        calls = tmp_path / "calls"
+        mock("keyguard", f'[ "$1" = list ] && echo list >> "{calls}"; true')
+
+        complete("_keyguard", "keyguard", *words)
+
+        assert not calls.exists()
+
 
 class TestCl:
     @pytest.fixture(autouse=True)

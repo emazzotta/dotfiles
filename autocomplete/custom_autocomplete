@@ -216,14 +216,42 @@ _envify()
 # Names live in this shell process and nowhere else. The store salts its
 # filenames precisely so a copy of it reveals no variable names; a plaintext
 # cache under ~/.cache would have handed them over for a plain file read.
-# Cost of that choice: one fingerprint per shell, on the first TAB.
-_keyguard_complete_existing_keys()
+# Cost of that choice: one fingerprint per shell, on the first TAB at a key.
+# zsh runs a complete -F function inside $(compgen ...), a subshell that drops
+# the cache, so _keyguard_zsh loads the names in the shell itself first.
+_keyguard_load_keys()
 {
-  if [[ -z "${_KEYGUARD_KEYS}" ]]; then
-    _KEYGUARD_KEYS=$(keyguard list 2>/dev/null | tr '\n' ' ')
-    [[ -z "${_KEYGUARD_KEYS}" ]] && return 0
+  local keys
+  [[ -n "${_KEYGUARD_KEYS_LOADED}" ]] && return 0
+  # zsh's completer chain retries a TAB that matched nothing up to five times:
+  # after a dismissed fingerprint, ask again only on a TAB 30 s later.
+  [[ -n "${_KEYGUARD_KEYS_FAILED_AT}" ]] && (( SECONDS - _KEYGUARD_KEYS_FAILED_AT < 30 )) && return 1
+  if keys=$(keyguard list 2>/dev/null) && [[ -n "${keys}" ]]; then
+    _KEYGUARD_KEYS="${keys}"
+    _KEYGUARD_KEYS_LOADED=1
+  else
+    _KEYGUARD_KEYS_FAILED_AT=${SECONDS}
+    return 1
   fi
-  COMPREPLY=($(compgen -W "${_KEYGUARD_KEYS}" -- "$cur"))
+}
+# Succeeds when the word at <cword> names an existing key, never where a secret goes.
+_keyguard_key_position()  # <command> <cword> <cur> <prev>
+{
+  [[ $2 -ge 2 && "$3" != -* && "$4" != --cache-duration ]] || return 1
+  case "$1" in
+    get) return 0 ;;
+    set|delete|rm) [[ $2 -eq 2 ]] ;;
+    mv|rename) [[ $2 -le 3 ]] ;;
+    *) return 1 ;;
+  esac
+}
+# shellcheck disable=SC2153,SC2154
+_keyguard_zsh()
+{
+  if _keyguard_key_position "${words[2]}" "$((CURRENT - 1))" "${words[CURRENT]}" "${words[CURRENT-1]}"; then
+    _keyguard_load_keys
+  fi
+  _bash_complete -o filenames -F _keyguard
 }
 
 _keyguard()
@@ -253,11 +281,12 @@ _keyguard()
     return 0
   fi
 
-  case "${prev}" in
-    --cache-duration)
-      return 0
-      ;;
-  esac
+  if _keyguard_key_position "${cmd}" "${COMP_CWORD}" "${cur}" "${prev}"; then
+    _keyguard_load_keys && _reply_matching <<< "${_KEYGUARD_KEYS}"
+    return 0
+  fi
+
+  [[ "${prev}" == --cache-duration ]] && return 0
 
   if [[ "${cur}" == -* ]]; then
     if [[ "${_KEYGUARD_FLAGS_FOR}" != "${cmd}" ]]; then
@@ -268,22 +297,10 @@ _keyguard()
     return 0
   fi
 
-  case "${cmd}" in
-    get)
-      _keyguard_complete_existing_keys
-      ;;
-    set|delete|rm)
-      # One key, then a value or nothing - never complete a key where a secret goes.
-      [[ ${COMP_CWORD} -eq 2 ]] && _keyguard_complete_existing_keys
-      ;;
-    mv|rename)
-      [[ ${COMP_CWORD} -eq 2 || ${COMP_CWORD} -eq 3 ]] && _keyguard_complete_existing_keys
-      ;;
-    import)
-      # Listed here, not left to -o default, which would offer files where set expects a secret.
-      [[ ${COMP_CWORD} -eq 2 ]] && _reply_lines < <(compgen -f -- "${cur}")
-      ;;
-  esac
+  # Listed here, not left to -o default, which would offer files where set expects a secret.
+  if [[ "${cmd}" == import && ${COMP_CWORD} -eq 2 ]]; then
+    _reply_lines < <(compgen -f -- "${cur}")
+  fi
   return 0
 }
 
@@ -510,7 +527,7 @@ _compadd_lines()
   compadd -- "${candidates[@]}"
 }
 # Unregistered on purpose: git's bash completion and Homebrew's zsh _git call _git_wt, zsh's own _git calls _git-wt.
-# shellcheck disable=SC2154
+# shellcheck disable=SC2153,SC2154
 _git_wt()
 {
   __gitcomp_nl "$(__git wt --complete "${words[@]:$((__git_cmd_idx + 1)):$((cword - __git_cmd_idx - 1))}")"
@@ -796,6 +813,9 @@ _host_resolver()
 complete -o default -F _dcp dcp docker-cp
 complete -F _envify envify
 complete -o filenames -F _keyguard keyguard
+if test "${ZSH_VERSION}"; then
+  compdef _keyguard_zsh keyguard
+fi
 complete -o nospace -F _agrep agrep
 complete -o nospace -F _kubeconf kubeconf kc
 complete -o nospace -F _bundleid bundleid
