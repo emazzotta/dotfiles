@@ -190,3 +190,15 @@ _superocd_mac_finish() {
     gsheet_backup -e "1KZK4zhVIMSk-EHjCc_E0O3MJOYTFOCWb6awhigELBJ8" "$GDRIVEDIR/Dokumente/Docs/Automated_Backups" && \
     notion_backup "$GDRIVEDIR/Dokumente/Docs/Automated_Backups"
 }
+
+# Deploys only when the pull brought new commits.
+webterminalupdate() {
+    local repo="$PRIVATE_PROJECTS/web-terminal" before
+    before=$(git -C "$repo" rev-parse HEAD) && \
+    git -C "$repo" pull || return
+    if [ "$(git -C "$repo" rev-parse HEAD)" = "$before" ]; then
+        echo "web-terminal unchanged at ${before:0:7}, nothing to deploy"
+        return 0
+    fi
+    "$repo/deploy/macos/install.sh" update
+}
