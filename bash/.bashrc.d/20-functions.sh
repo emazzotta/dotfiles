@@ -176,7 +176,7 @@ _superocd_mac_start() {
     git -C "$DOTFILESPATH" pull --rebase --autostash --quiet && \
     ocd && \
     tmux-agent install && \
-    "$PRIVATE_PROJECTS/web-terminal/deploy/macos/install.sh" update && \
+    webterminalupdate && \
     devbox-drive --mount && \
     rmraycastclipboard && \
     rmmac && \
