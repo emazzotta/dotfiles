@@ -16,13 +16,15 @@ As a Claude Code hook (the hook's JSON on stdin), in ${CLAUDE_CONFIG_DIR:-~/.cla
 After saving a request the hook waits for the web terminal to answer it, if the Claude Code
 among its nearest ancestors shows the dialog: a headless one (-p, --print, --input-format,
 --output-format) waits for the hook too, and one that cannot be found gets no wait. It writes
-<key>.waiting, {"nonce": <fresh 32 hex chars>, "pid": <its pid>}, and polls for
+<key>.waiting, {"nonce": <fresh 32 hex chars>, "pid": <its pid>}, touches its mtime every
+HEARTBEAT_S while it waits, and polls for
 <key>.answer.json, {"nonce", "answer": "once" | "always" | "deny", "message"?}. Only an
 answer with that nonce becomes the decision it prints: allow, allow with the suggestions
 other than setMode, or deny with the message. Any other answer is removed and ignored.
 After WAIT_S, on an error, or when Claude Code stops it because the dialog was answered
 in the terminal, it prints nothing, so the dialog stays as it is. It removes .waiting and
-.answer.json on every exit; a reader checks the pid, since a SIGKILL leaves .waiting.
+.answer.json on every exit. A SIGKILL leaves .waiting behind, so a reader takes it as
+live only while its mtime is recent; the pid is there for diagnosis.
 
 The question file goes once the dialog closes: PostToolUse or PostToolUseFailure of
 AskUserQuestion, a permission prompt of the conversation's own for another tool, and
@@ -67,8 +69,10 @@ KEY_CHARS: Final = 16
 STALE_AFTER: Final = timedelta(days=1)
 WAIT_S: Final = timedelta(seconds=590)
 POLL_S: Final = timedelta(seconds=0.5)
+HEARTBEAT_S: Final = timedelta(seconds=5)
 WAIT_VARIABLE: Final = "CLAUDE_QUESTION_WAIT_S"
 POLL_VARIABLE: Final = "CLAUDE_QUESTION_POLL_S"
+HEARTBEAT_VARIABLE: Final = "CLAUDE_QUESTION_HEARTBEAT_S"
 NONCE_BYTES: Final = 16
 MESSAGE_LIMIT: Final = 4000
 DENIED: Final = "The owner denied this in the web terminal."
@@ -226,7 +230,7 @@ def await_answer(request: Path, suggestions: list[object]) -> None:
         answer.unlink(missing_ok=True)
         nonce = secrets.token_hex(NONCE_BYTES)
         save(waiting, {"nonce": nonce, "pid": os.getpid()})
-        decision = poll(answer, nonce, suggestions)
+        decision = poll(waiting, answer, nonce, suggestions)
         if decision is not None:
             print(json.dumps(decision, separators=(",", ":")), flush=True)
     except Exception as error:  # noqa: BLE001 - any failure leaves the dialog to the terminal
@@ -269,14 +273,25 @@ def is_claude(args: list[str]) -> bool:
     return Path(program).name == "claude" or VERSION_BINARY.search(program) is not None or runs_cli
 
 
-def poll(answer: Path, nonce: str, suggestions: list[object]) -> dict[str, object] | None:
+def poll(waiting: Path, answer: Path, nonce: str, suggestions: list[object]) -> dict[str, object] | None:
     deadline = time.monotonic() + seconds(WAIT_VARIABLE, WAIT_S)
     interval = seconds(POLL_VARIABLE, POLL_S)
+    heartbeat = seconds(HEARTBEAT_VARIABLE, HEARTBEAT_S)
+    next_beat = time.monotonic() + heartbeat
     while True:
         decision = take(answer, nonce, suggestions)
         if decision is not None or time.monotonic() >= deadline:
             return decision
+        if time.monotonic() >= next_beat:
+            touch(waiting)
+            next_beat = time.monotonic() + heartbeat
         time.sleep(interval)
+
+
+def touch(waiting: Path) -> None:
+    """Mark the wait as live; a failure only lets the mark go stale sooner."""
+    with suppress(OSError):
+        os.utime(waiting)
 
 
 def take(answer: Path, nonce: str, suggestions: list[object]) -> dict[str, object] | None:

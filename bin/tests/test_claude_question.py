@@ -17,8 +17,9 @@ ASKED = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_
          "tool_input": {"questions": QUESTIONS}}
 
 
-def hook_env(tmp_path, wait="0", poll="0.01"):
-    return {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude"), "CLAUDE_QUESTION_WAIT_S": wait, "CLAUDE_QUESTION_POLL_S": poll}
+def hook_env(tmp_path, wait="0", poll="0.01", heartbeat="5"):
+    return {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude"), "CLAUDE_QUESTION_WAIT_S": wait, "CLAUDE_QUESTION_POLL_S": poll,
+            "CLAUDE_QUESTION_HEARTBEAT_S": heartbeat}
 
 
 def hook_input(event):
@@ -181,7 +182,7 @@ def folder(tmp_path):
     return tmp_path / "claude" / "permissions" / SESSION
 
 
-def start(tmp_path, event, poll="0.01", ps=INTERACTIVE):
+def start(tmp_path, event, poll="0.01", ps=INTERACTIVE, heartbeat="5"):
     """Start the hook in the background with Claude Code's full wait, so only an answer or a signal ends it.
 
     The ps it finds first stands in for the real one, which would show the processes running the tests."""
@@ -189,7 +190,7 @@ def start(tmp_path, event, poll="0.01", ps=INTERACTIVE):
     mock_bin.mkdir(exist_ok=True)
     (mock_bin / "ps").write_text(f"#!/bin/bash\n{ps}\n")
     (mock_bin / "ps").chmod(0o755)
-    environment = {**os.environ, **hook_env(tmp_path, wait="590", poll=poll),
+    environment = {**os.environ, **hook_env(tmp_path, wait="590", poll=poll, heartbeat=heartbeat),
                    "PATH": f"{mock_bin}:{os.environ['PATH']}"}
     process = subprocess.Popen([str(BIN_DIR / "claude-question")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, env=environment)
@@ -422,3 +423,28 @@ def should_keep_a_fresh_empty_session_folder(run_cli, tmp_path):
     hook(run_cli, tmp_path, permission({"command": "make build"}))
 
     assert fresh.exists()
+
+
+def should_refresh_the_waiting_marks_mtime_while_it_waits(tmp_path):
+    process = start(tmp_path, asking([]), heartbeat="0.05")
+    waiting_file = waiting(tmp_path)
+    an_hour_ago = time.time() - 60 * 60
+    os.utime(waiting_file, (an_hour_ago, an_hour_ago))
+
+    until(lambda: waiting_file.stat().st_mtime > time.time() - 20)
+    answer(waiting_file, answer="once")
+
+    assert finished(process) == (0, decision({"behavior": "allow"}))
+
+
+def should_keep_waiting_when_the_heartbeat_fails(tmp_path):
+    process = start(tmp_path, asking([]), heartbeat="0.05")
+    waiting_file = waiting(tmp_path)
+    nonce = nonce_of(waiting_file)
+    waiting_file.unlink()
+    time.sleep(0.3)  # several heartbeats on the missing mark
+    still_waiting = process.poll()
+
+    write_answer(waiting_file, json.dumps({"nonce": nonce, "answer": "once"}))
+
+    assert (still_waiting, finished(process)) == (None, (0, decision({"behavior": "allow"})))
