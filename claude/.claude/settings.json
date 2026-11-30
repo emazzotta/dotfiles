@@ -183,7 +183,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question"
+            "command": "/home/opencode/dotfiles/bin/claude-question",
+            "timeout": 600
           }
         ]
       }

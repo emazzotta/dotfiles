@@ -8,9 +8,19 @@ As a Claude Code hook (the hook's JSON on stdin), in ${CLAUDE_CONFIG_DIR:-~/.cla
   transcript only after the answer, so the web terminal's chat reads this file to show
   the questions as a card while the dialog is open.
 - PermissionRequest of another tool saves {"tool", "input", "agent": <subagent id or
-  null>} to permissions/<session id>/<main or agent>-<hash of tool and input>.json, one
-  file per request. The chat shows a subagent's request, which no step of its own holds,
-  and a plan before the transcript has it, from these files.
+  null>, "suggestions": <permission_suggestions>} to permissions/<session id>/<key>.json,
+  <key> being <main or agent>-<hash of tool and input>, one file per request. The chat
+  shows a subagent's request, which no step of its own holds, and a plan before the
+  transcript has it, from these files.
+
+After saving a request the hook waits for the web terminal to answer it. It writes
+<key>.waiting, {"nonce": <fresh 32 hex chars>, "pid": <its pid>}, and polls for
+<key>.answer.json, {"nonce", "answer": "once" | "always" | "deny", "message"?}. Only an
+answer with that nonce becomes the decision it prints: allow, allow with the suggestions
+other than setMode, or deny with the message. Any other answer is removed and ignored.
+After WAIT_S, on an error, or when Claude Code stops it because the dialog was answered
+in the terminal, it prints nothing, so the dialog stays as it is. It removes .waiting and
+.answer.json on every exit; a reader checks the pid, since a SIGKILL leaves .waiting.
 
 The question file goes once the dialog closes: PostToolUse or PostToolUseFailure of
 AskUserQuestion, a permission prompt of the conversation's own for another tool, and
@@ -27,12 +37,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import signal
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import timedelta
+from enum import Enum
 from pathlib import Path
+from types import FrameType
 from typing import Final
 from uuid import UUID
 
@@ -46,6 +61,15 @@ MAIN: Final = "main"
 SUBAGENT: Final = "agent"
 KEY_CHARS: Final = 16
 STALE_AFTER: Final = timedelta(days=1)
+WAIT_S: Final = timedelta(seconds=590)
+POLL_S: Final = timedelta(seconds=0.5)
+WAIT_VARIABLE: Final = "CLAUDE_QUESTION_WAIT_S"
+POLL_VARIABLE: Final = "CLAUDE_QUESTION_POLL_S"
+NONCE_BYTES: Final = 16
+MESSAGE_LIMIT: Final = 4000
+DENIED: Final = "The owner denied this in the web terminal."
+SET_MODE: Final = "setMode"
+STOP_SIGNALS: Final = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 USAGE: Final = """Usage: claude-question
 
 A Claude Code hook: reads the hook event on stdin and keeps the open
@@ -106,7 +130,13 @@ def requested(event: dict[str, object]) -> dict[str, object]:
         "tool": str(event.get("tool_name") or ""),
         "input": tool_input if isinstance(tool_input, dict) else {},
         "agent": agent if isinstance(agent, str) and agent else None,
+        "suggestions": suggested(event),
     }
+
+
+def suggested(event: dict[str, object]) -> list[object]:
+    suggestions = event.get("permission_suggestions")
+    return suggestions if isinstance(suggestions, list) else []
 
 
 def request_file(session: UUID, request: dict[str, object]) -> Path:
@@ -144,13 +174,103 @@ def keep_permissions(session: UUID, event: dict[str, object]) -> None:
     name = event.get("hook_event_name")
     if requests_permission(event):
         request = requested(event)
-        save(request_file(session, request), request)
+        path = request_file(session, request)
+        save(path, request)
         prune_stale()
+        await_answer(path, suggested(event))
     elif name == "SessionEnd":
         shutil.rmtree(permission_folder(session), ignore_errors=True)
     elif name in MAIN_TURN_EVENTS:
         for path in permission_folder(session).glob(f"{MAIN}-*.json"):
             path.unlink(missing_ok=True)
+
+
+class Answer(Enum):
+    ONCE = "once"
+    ALWAYS = "always"
+    DENY = "deny"
+
+
+def seconds(variable: str, default: timedelta) -> float:
+    """The duration in the environment variable, for tests, else the default."""
+    try:
+        value = float(os.environ[variable])
+    except (KeyError, ValueError):
+        return default.total_seconds()
+    return value if value >= 0 else default.total_seconds()
+
+
+def stop(_signal: int, _frame: FrameType | None) -> None:
+    raise SystemExit(0)
+
+
+def await_answer(request: Path, suggestions: list[object]) -> None:
+    """Print the decision the web terminal answers for this request, or nothing."""
+    waiting, answer = request.with_suffix(".waiting"), request.with_suffix(".answer.json")
+    previous = {stop_signal: signal.signal(stop_signal, stop) for stop_signal in STOP_SIGNALS}
+    try:
+        answer.unlink(missing_ok=True)
+        nonce = secrets.token_hex(NONCE_BYTES)
+        save(waiting, {"nonce": nonce, "pid": os.getpid()})
+        decision = poll(answer, nonce, suggestions)
+        if decision is not None:
+            print(json.dumps(decision, separators=(",", ":")), flush=True)
+    except Exception as error:  # noqa: BLE001 - any failure leaves the dialog to the terminal
+        print(f"claude-question: {error}", file=sys.stderr)
+    finally:
+        for path in (waiting, answer):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+        for stop_signal, handler in previous.items():
+            signal.signal(stop_signal, handler)
+
+
+def poll(answer: Path, nonce: str, suggestions: list[object]) -> dict[str, object] | None:
+    deadline = time.monotonic() + seconds(WAIT_VARIABLE, WAIT_S)
+    interval = seconds(POLL_VARIABLE, POLL_S)
+    while True:
+        decision = take(answer, nonce, suggestions)
+        if decision is not None or time.monotonic() >= deadline:
+            return decision
+        time.sleep(interval)
+
+
+def take(answer: Path, nonce: str, suggestions: list[object]) -> dict[str, object] | None:
+    """The decision in the answer file, which goes either way; None when there is none for this nonce."""
+    try:
+        content = answer.read_bytes()
+    except FileNotFoundError:
+        return None
+    answer.unlink(missing_ok=True)
+    try:
+        reply = json.loads(content)
+    except ValueError:
+        return None
+    return decided(reply, suggestions) if answers(reply, nonce) else None
+
+
+def answers(reply: object, nonce: str) -> bool:
+    if not isinstance(reply, dict) or reply.get("nonce") != nonce:
+        return False
+    message = reply.get("message")
+    fits = message is None or (isinstance(message, str) and len(message) <= MESSAGE_LIMIT)
+    return fits and reply.get("answer") in [answer.value for answer in Answer]
+
+
+def decided(reply: dict[str, object], suggestions: list[object]) -> dict[str, object]:
+    answer = Answer(reply["answer"])
+    if answer is Answer.DENY:
+        return permission_decision({"behavior": "deny", "message": reply.get("message") or DENIED})
+    kept = [] if answer is Answer.ONCE else [rule for rule in suggestions if not sets_mode(rule)]
+    return permission_decision({"behavior": "allow", **({"updatedPermissions": kept} if kept else {})})
+
+
+def sets_mode(suggestion: object) -> bool:
+    return isinstance(suggestion, dict) and suggestion.get("type") == SET_MODE
+
+
+def permission_decision(decision: dict[str, object]) -> dict[str, object]:
+    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
 
 
 def handle(event: dict[str, object]) -> None:
