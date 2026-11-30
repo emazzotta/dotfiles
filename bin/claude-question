@@ -13,7 +13,9 @@ As a Claude Code hook (the hook's JSON on stdin), in ${CLAUDE_CONFIG_DIR:-~/.cla
   shows a subagent's request, which no step of its own holds, and a plan before the
   transcript has it, from these files.
 
-After saving a request the hook waits for the web terminal to answer it. It writes
+After saving a request the hook waits for the web terminal to answer it, if the Claude Code
+among its nearest ancestors shows the dialog: a headless one (-p, --print, --input-format,
+--output-format) waits for the hook too, and one that cannot be found gets no wait. It writes
 <key>.waiting, {"nonce": <fresh 32 hex chars>, "pid": <its pid>}, and polls for
 <key>.answer.json, {"nonce", "answer": "once" | "always" | "deny", "message"?}. Only an
 answer with that nonce becomes the decision it prints: allow, allow with the suggestions
@@ -37,9 +39,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -70,6 +74,10 @@ MESSAGE_LIMIT: Final = 4000
 DENIED: Final = "The owner denied this in the web terminal."
 SET_MODE: Final = "setMode"
 STOP_SIGNALS: Final = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+ANCESTOR_LEVELS: Final = 5
+PS_TIMEOUT_S: Final = 2
+HEADLESS_OPTIONS: Final = frozenset({"-p", "--print", "--input-format", "--output-format"})
+VERSION_BINARY: Final = re.compile(r"/versions/\d+\.\d+\.\d+$")
 USAGE: Final = """Usage: claude-question
 
 A Claude Code hook: reads the hook event on stdin and keeps the open
@@ -146,14 +154,18 @@ def request_file(session: UUID, request: dict[str, object]) -> Path:
 
 
 def prune_stale() -> None:
+    """Remove requests, waiting marks and answers older than a day, and session folders they leave empty."""
     oldest = time.time() - STALE_AFTER.total_seconds()
-    for path in (claude_dir() / PERMISSIONS).glob("*/*.json"):
-        try:
-            if path.stat().st_mtime < oldest:
-                path.unlink()
-                path.parent.rmdir()
-        except OSError:
-            continue
+    folders = [path for path in (claude_dir() / PERMISSIONS).glob("*") if path.is_dir()]
+    for folder in folders:
+        for path in [*folder.glob("*.json"), *folder.glob("*.waiting")]:
+            with suppress(OSError):
+                if path.stat().st_mtime < oldest:
+                    path.unlink()
+                    folder.rmdir()
+        with suppress(OSError):
+            if folder.stat().st_mtime < oldest:
+                folder.rmdir()
 
 
 def save(path: Path, content: dict[str, object]) -> None:
@@ -206,6 +218,8 @@ def stop(_signal: int, _frame: FrameType | None) -> None:
 
 def await_answer(request: Path, suggestions: list[object]) -> None:
     """Print the decision the web terminal answers for this request, or nothing."""
+    if not interactive_claude():
+        return
     waiting, answer = request.with_suffix(".waiting"), request.with_suffix(".answer.json")
     previous = {stop_signal: signal.signal(stop_signal, stop) for stop_signal in STOP_SIGNALS}
     try:
@@ -223,6 +237,36 @@ def await_answer(request: Path, suggestions: list[object]) -> None:
                 path.unlink(missing_ok=True)
         for stop_signal, handler in previous.items():
             signal.signal(stop_signal, handler)
+
+
+def interactive_claude() -> bool:
+    """Whether the Claude Code running this hook shows its dialog: False when headless, or when not found."""
+    pid = os.getppid()
+    for _ in range(ANCESTOR_LEVELS):
+        process = parent_and_args(pid)
+        if process is None:
+            return False
+        pid, args = process
+        if is_claude(args):
+            return not any(arg.split("=", 1)[0] in HEADLESS_OPTIONS for arg in args)
+    return False
+
+
+def parent_and_args(pid: int) -> tuple[int, list[str]] | None:
+    try:
+        shown = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True,
+                               timeout=PS_TIMEOUT_S, check=True).stdout
+        parent, args = shown.split(None, 1)
+        return int(parent), args.split()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def is_claude(args: list[str]) -> bool:
+    program = args[0]
+    script = args[1] if len(args) > 1 else ""
+    runs_cli = Path(script).name == "cli.js" and "claude" in script
+    return Path(program).name == "claude" or VERSION_BINARY.search(program) is not None or runs_cli
 
 
 def poll(answer: Path, nonce: str, suggestions: list[object]) -> dict[str, object] | None:

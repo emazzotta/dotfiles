@@ -25,8 +25,12 @@ def hook_input(event):
     return json.dumps({"session_id": SESSION, "cwd": "/workspace", **event}, indent=2)
 
 
+INTERACTIVE = 'echo "1 claude --resume 4a015f0f"'
+
+
 def hook(run_cli, tmp_path, event, wait="0"):
-    return run_cli("claude-question", env_extra=hook_env(tmp_path, wait), stdin=hook_input(event))
+    return run_cli("claude-question", env_extra=hook_env(tmp_path, wait), mock_bins={"ps": INTERACTIVE},
+                   stdin=hook_input(event))
 
 
 def saved(tmp_path):
@@ -177,11 +181,18 @@ def folder(tmp_path):
     return tmp_path / "claude" / "permissions" / SESSION
 
 
-def start(tmp_path, event, poll="0.01"):
-    """Start the hook in the background with Claude Code's full wait, so only an answer or a signal ends it."""
+def start(tmp_path, event, poll="0.01", ps=INTERACTIVE):
+    """Start the hook in the background with Claude Code's full wait, so only an answer or a signal ends it.
+
+    The ps it finds first stands in for the real one, which would show the processes running the tests."""
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir(exist_ok=True)
+    (mock_bin / "ps").write_text(f"#!/bin/bash\n{ps}\n")
+    (mock_bin / "ps").chmod(0o755)
+    environment = {**os.environ, **hook_env(tmp_path, wait="590", poll=poll),
+                   "PATH": f"{mock_bin}:{os.environ['PATH']}"}
     process = subprocess.Popen([str(BIN_DIR / "claude-question")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True,
-                               env={**os.environ, **hook_env(tmp_path, wait="590", poll=poll)})
+                               stderr=subprocess.PIPE, text=True, env=environment)
     process.stdin.write(hook_input(event))
     process.stdin.close()
     return process
@@ -295,6 +306,7 @@ def should_never_answer_a_request_from_the_answer_an_earlier_wait_left(load_scri
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("CLAUDE_QUESTION_WAIT_S", "0")
     monkeypatch.setattr(module.secrets, "token_hex", lambda _size: "ab" * 16)
+    monkeypatch.setattr(module, "interactive_claude", lambda: True)
     event = {"session_id": SESSION, **asking([])}
     earlier = module.request_file(module.UUID(SESSION), module.requested(event)).with_suffix(".answer.json")
     earlier.parent.mkdir(parents=True)
@@ -332,3 +344,81 @@ def should_print_nothing_when_the_answer_cannot_be_read(tmp_path):
     waiting_file.with_suffix(".answer.json").mkdir()
 
     assert finished(process) == (0, "")
+
+
+def ancestors(tmp_path, args, depth):
+    """A ps that shows a shell for each ancestor up to depth, and Claude Code with args at depth."""
+    calls = tmp_path / "ps-calls"
+    return (f'echo "$*" >> "{calls}"; if [ "$(wc -l < "{calls}")" -ge {depth} ]; '
+            f'then echo "1 {args}"; else echo "4242 /bin/zsh -l"; fi')
+
+
+@pytest.mark.parametrize("args,depth", [
+    ("claude --resume 4a015f0f", 1),
+    ("/home/opencode/.local/share/claude/versions/2.1.332 --continue", 1),
+    ("node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js", 1),
+    ("/usr/local/bin/claude --permission-mode plan", 5),
+], ids=["claude", "versions-binary", "cli-js", "fifth-ancestor"])
+def should_wait_for_an_answer_in_a_claude_session_with_a_dialog(tmp_path, args, depth):
+    process = start(tmp_path, asking([]), ps=ancestors(tmp_path, args, depth))
+
+    waiting(tmp_path)
+    process.terminate()
+
+    assert finished(process) == (0, "")
+
+
+def should_ask_ps_for_each_ancestor_from_its_parent_up(tmp_path):
+    process = start(tmp_path, asking([]), ps=ancestors(tmp_path, "claude", 2))
+
+    waiting(tmp_path)
+    process.terminate()
+    finished(process)
+
+    assert (tmp_path / "ps-calls").read_text().splitlines() == [
+        f"-o ppid=,args= -p {os.getpid()}", "-o ppid=,args= -p 4242"]
+
+
+@pytest.mark.parametrize("ps", [
+    lambda tmp_path: ancestors(tmp_path, "claude -p 'fix the build'", 1),
+    lambda tmp_path: ancestors(tmp_path, "claude --print", 2),
+    lambda tmp_path: ancestors(tmp_path, "claude --output-format stream-json --verbose", 1),
+    lambda tmp_path: ancestors(tmp_path, "node /opt/claude-code/cli.js --input-format stream-json", 1),
+    lambda tmp_path: ancestors(tmp_path, "claude --output-format=json", 1),
+    lambda tmp_path: ancestors(tmp_path, "claude", 6),
+    lambda tmp_path: 'echo "4242 /bin/zsh -l"',
+    lambda tmp_path: 'echo "4242 /usr/bin/claude-sync --push"',
+    lambda tmp_path: "exit 1",
+    lambda tmp_path: "echo garbage",
+], ids=["print-short", "print", "output-format", "input-format", "output-format-joined", "sixth-ancestor",
+        "no-claude", "claude-lookalike", "ps-fails", "ps-unreadable"])
+def should_save_the_request_and_return_at_once_when_no_dialog_can_be_answered(tmp_path, ps):
+    process = start(tmp_path, asking([]), ps=ps(tmp_path))
+
+    assert (finished(process), left(tmp_path)) == ((0, ""), ["json"])
+
+
+def should_remove_a_waiting_mark_and_an_answer_left_over_a_day_and_their_session_folder(run_cli, tmp_path):
+    ended = tmp_path / "claude" / "permissions" / "cccccccc-0000-4000-8000-000000000003"
+    emptied = tmp_path / "claude" / "permissions" / "dddddddd-0000-4000-8000-000000000004"
+    ended.mkdir(parents=True)
+    emptied.mkdir()
+    two_days_ago = time.time() - 2 * 24 * 60 * 60
+    for leftover in (ended / "agent-0123456789abcdef.waiting", ended / "agent-0123456789abcdef.answer.json"):
+        leftover.write_text("{}")
+        os.utime(leftover, (two_days_ago, two_days_ago))
+    for folder_path in (ended, emptied):
+        os.utime(folder_path, (two_days_ago, two_days_ago))
+
+    hook(run_cli, tmp_path, permission({"command": "make build"}))
+
+    assert (ended.exists(), emptied.exists(), requests(tmp_path)) == (False, False, [BUILD])
+
+
+def should_keep_a_fresh_empty_session_folder(run_cli, tmp_path):
+    fresh = tmp_path / "claude" / "permissions" / "dddddddd-0000-4000-8000-000000000004"
+    fresh.mkdir(parents=True)
+
+    hook(run_cli, tmp_path, permission({"command": "make build"}))
+
+    assert fresh.exists()
