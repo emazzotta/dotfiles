@@ -191,13 +191,18 @@ _superocd_mac_finish() {
     notion_backup "$GDRIVEDIR/Dokumente/Docs/Automated_Backups"
 }
 
-# Deploys only when the pull brought new commits.
+# Deploys only when the pull brought new commits, or always with --force.
 webterminalupdate() {
-    local repo="$PRIVATE_PROJECTS/web-terminal" before
+    local repo="$PRIVATE_PROJECTS/web-terminal" force=false before
+    case "${1:-}" in
+        "") ;;
+        --force) force=true ;;
+        *) echo "Usage: webterminalupdate [--force]" >&2; return 2 ;;
+    esac
     before=$(git -C "$repo" rev-parse HEAD) && \
     git -C "$repo" pull || return
-    if [ "$(git -C "$repo" rev-parse HEAD)" = "$before" ]; then
-        echo "web-terminal unchanged at ${before:0:7}, nothing to deploy"
+    if [ "$force" = false ] && [ "$(git -C "$repo" rev-parse HEAD)" = "$before" ]; then
+        echo "web-terminal unchanged at ${before:0:7}, nothing to deploy (--force redeploys)"
         return 0
     fi
     "$repo/deploy/macos/install.sh" update

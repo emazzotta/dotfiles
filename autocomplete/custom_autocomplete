@@ -853,6 +853,7 @@ complete -F _complete_help_subcommands bot-schedule fleet tmux-agent wt-status
 complete -o default -F _complete_script_words demo
 complete -F _complete_script_words claude-plugin-update gup leorun ref-pin tmux-overview
 complete -F _docker_script docker-debug docker-exec docker-inspect
+complete -W --force webterminalupdate
 complete -F _external_disks flash_disk_with_zeros
 complete -F _external_partitions mount_ext
 complete -F _git_squash_commits_x_y git_squash_commits_x_y
