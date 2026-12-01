@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Write a git commit message with Claude for the diff on stdin.
+
+The web terminal runs this as COMMIT_MESSAGE_COMMAND on the box the repository is on
+(its docs/box.md, Commit Messages): the message goes to stdout, anything else exits
+nonzero and the terminal falls back to a message from the file list. An empty stdin
+exits 2 at once, without asking a model, which is how its doctor checks the command.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from subprocess import SubprocessError, run
+from typing import Final
+
+MODEL: Final = "sonnet"
+# The terminal ends the command after 60 s; giving up first leaves no orphaned model call.
+TIMEOUT_SECONDS: Final = 55
+NO_DIFF_EXIT: Final = 2
+NO_MESSAGE_EXIT: Final = 1
+FENCE = re.compile(r"\A```[\w-]*\n(.*?)\n?```\Z", re.DOTALL)
+TRAILER = re.compile(r"^co-authored-by:.*$\n?", re.IGNORECASE | re.MULTILINE)
+PROMPT: Final = """\
+Write the git commit message for the diff on stdin.
+- Subject: imperative mood, sentence case, at most 72 characters, no trailing period.
+- Then a blank line and a short body, wrapped at 72 columns, that says why the change
+  was made, as far as the diff shows it. Leave the body out for a trivial change.
+- No trailer (no Co-Authored-By), no code fence, no preamble: reply with the message only.
+"""
+
+
+def claude() -> str:
+    """The SSH session has the system PATH only, where the installer's link is not."""
+    return shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
+
+
+def prompt_for(title: str | None) -> str:
+    return PROMPT + (f"The coding session that made the change is titled: {title}\n" if title else "")
+
+
+def cleaned(reply: str) -> str:
+    text = reply.strip()
+    fenced = FENCE.match(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    return TRAILER.sub("", text).strip()
+
+
+def write_message(diff: str, title: str | None) -> str | None:
+    command = [
+        claude(), "-p", prompt_for(title), "--model", MODEL, "--tools", "",
+        "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
+        "--no-session-persistence", "--output-format", "text",
+    ]
+    # An empty working directory keeps the repository's CLAUDE.md out of the model's context.
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            result = run(command, input=diff, cwd=scratch, capture_output=True, text=True,
+                         timeout=TIMEOUT_SECONDS, check=False)
+        except (SubprocessError, OSError):
+            return None
+    message = cleaned(result.stdout) if result.returncode == 0 else ""
+    return message or None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--title", help="the title of the session that made the change")
+    args = parser.parse_args()
+    diff = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    if not diff.strip():
+        print("commit-message: no diff on stdin", file=sys.stderr)
+        return NO_DIFF_EXIT
+    message = write_message(diff, args.title)
+    if message is None:
+        print("commit-message: Claude wrote no message", file=sys.stderr)
+        return NO_MESSAGE_EXIT
+    print(message)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
