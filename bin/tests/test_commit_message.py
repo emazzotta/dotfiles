@@ -41,10 +41,10 @@ class TestCommitMessage:
         assert (args[0], args[2:], (tmp_path / "stdin").read_text()) == ("-p", FLAGS, DIFF)
         assert Path((tmp_path / "cwd").read_text().strip()) != tmp_path
 
-    def should_name_the_session_title_in_the_prompt(self, run_cli, tmp_path):
-        run_cli("commit-message", ["--title", "Fix the form"], stdin=DIFF, mock_bins=fake_claude(tmp_path, "Fix it"), isolate_path=True)
+    def should_name_the_session_title_in_the_prompt_even_when_it_starts_with_a_dash(self, run_cli, tmp_path):
+        result = run_cli("commit-message", ["--title=-v fix the form"], stdin=DIFF, mock_bins=fake_claude(tmp_path, "Fix it"), isolate_path=True)
 
-        assert "Fix the form" in arguments(tmp_path)[1]
+        assert (result.returncode, "-v fix the form" in arguments(tmp_path)[1]) == (0, True)
 
     def should_exit_at_once_without_asking_claude_when_stdin_holds_no_diff(self, run_cli, tmp_path):
         result = run_cli("commit-message", stdin="", mock_bins=fake_claude(tmp_path, "never"), isolate_path=True)
