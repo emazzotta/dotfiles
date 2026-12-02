@@ -2,9 +2,11 @@ import importlib
 import os
 import platform
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 
@@ -16,6 +18,16 @@ IS_DARWIN = platform.system() == "Darwin"
 # envify.py reads the keyguard bridge port from here: a script under test that loads a
 # secret without a stand-in must fail, never reach the real bridge.
 os.environ["PARAM_SERVER_PORT"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def restore_signal_handlers() -> Iterator[None]:
+    """A script run in-process may install handlers (cl's exit guard); never leave them to the next test."""
+    guarded = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+    previous = {number: signal.getsignal(number) for number in guarded}
+    yield
+    for number, handler in previous.items():
+        signal.signal(number, handler)
 
 
 @pytest.fixture
