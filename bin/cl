@@ -11,6 +11,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import sys
 import threading
 import importlib.util
@@ -21,8 +22,10 @@ from pathlib import Path
 from subprocess import DEVNULL, PIPE, Popen, SubprocessError, run
 from time import perf_counter, sleep, time, time_ns
 from types import FrameType
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
+import envify
 import session_move
 import session_registry
 
@@ -212,7 +215,9 @@ def _relay_stderr(read_fd: int, captured: bytearray, optional_paths: list[Path])
         pending = _emit_lines(pending + chunk, optional_paths)
 
 
-def _run_capturing_stderr(command: list[str], optional_paths: list[Path]) -> tuple[int, str]:
+def _run_capturing_stderr(
+    command: list[str], optional_paths: list[Path], env: dict[str, str] | None = None,
+) -> tuple[int, str]:
     """Run docker with its stderr relayed through us, minus the startup chatter.
 
     Keeps the head of the stream so a refused mount can be read back after the
@@ -223,8 +228,9 @@ def _run_capturing_stderr(command: list[str], optional_paths: list[Path]) -> tup
     captured = bytearray()
     relay = threading.Thread(target=_relay_stderr, args=(read_fd, captured, optional_paths), daemon=True)
     relay.start()
+    run_kwargs = {"env": env} if env is not None else {}
     try:
-        returncode = run(command, stderr=write_fd).returncode
+        returncode = run(command, stderr=write_fd, **run_kwargs).returncode
     finally:
         _profile("docker compose run returned")
         os.close(write_fd)
@@ -283,6 +289,11 @@ def _ending_signal(returncode: int) -> int | None:
 
 IS_DARWIN = platform.system() == "Darwin"
 OPENCODE_ROOT = Path.home() / "Projects" / "private" / "opencode"
+OPENCODE_CONFIG = Path("opencode") / "config" / "opencode" / "opencode.json"
+LOCAL_MODEL_PORTS = (11434, 1234, 8888)
+LOCAL_PROVIDER_HOSTS = ("host.docker.internal", "localhost", "127.0.0.1")
+LOCAL_PORT_PROBE_TIMEOUT_S = 0.5
+ENV_REF_PATTERN = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
 COMPOSE_FILE = OPENCODE_ROOT / "docker-compose.yml"
 LEONARDO_PROJECTS = Path.home() / "Projects" / "leo-productions"
 LEONARDO_COMMONS = LEONARDO_PROJECTS / "leonardo-commons"
@@ -521,6 +532,7 @@ def _denied_mount(stderr_text: str, optional_paths: list[Path]) -> Path | None:
 
 def _retry_without_denied_mount(
     command: list[str], stderr_text: str, optional_paths: list[Path], container_name: str,
+    env: dict[str, str] | None = None,
 ) -> int | None:
     """Rerun without each auto-mounted folder docker refused, so none of them can kill the session."""
     returncode = None
@@ -533,7 +545,10 @@ def _retry_without_denied_mount(
         _remove_container(container_name)
         command = _drop_mount(command, denied)
         optional_paths = [path for path in optional_paths if path != denied]
-        returncode, stderr_text = _run_capturing_stderr(command, optional_paths)
+        returncode, stderr_text = (
+            _run_capturing_stderr(command, optional_paths, env=env)
+            if env is not None else _run_capturing_stderr(command, optional_paths)
+        )
         denied = _denied_mount(stderr_text, optional_paths) if returncode else None
     return returncode
 
@@ -1281,15 +1296,81 @@ def run_in_place(
     os.execvp(entrypoint, command)
 
 
+def _local_provider_endpoint(provider: object) -> tuple[str, int, str] | None:
+    if not isinstance(provider, dict):
+        return None
+    options = provider.get("options")
+    if not isinstance(options, dict):
+        return None
+    base_url = options.get("baseURL")
+    api_key = options.get("apiKey")
+    if not isinstance(base_url, str) or not isinstance(api_key, str):
+        return None
+    parsed = urlparse(base_url)
+    match = ENV_REF_PATTERN.fullmatch(api_key)
+    if parsed.port not in LOCAL_MODEL_PORTS or match is None or not parsed.hostname:
+        return None
+    host = "127.0.0.1" if parsed.hostname in LOCAL_PROVIDER_HOSTS else parsed.hostname
+    return host, parsed.port, match.group(1)
+
+
+def _port_is_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=LOCAL_PORT_PROBE_TIMEOUT_S):
+            return True
+    except OSError:
+        return False
+
+
+def local_model_env_vars(config_path: Path) -> list[str]:
+    try:
+        data = json.loads(config_path.read_text())
+    except (OSError, ValueError):
+        return []
+    providers = data.get("provider")
+    if not isinstance(providers, dict):
+        return []
+    needed: list[str] = []
+    for provider in providers.values():
+        endpoint = _local_provider_endpoint(provider)
+        if endpoint is None or endpoint[2] in needed:
+            continue
+        if _port_is_open(endpoint[0], endpoint[1]):
+            needed.append(endpoint[2])
+    return needed
+
+
+def load_local_model_env(config_path: Path) -> tuple[list[str], dict[str, str] | None]:
+    """Load envify tokens once for reachable local model providers so sync and docker share one prompt."""
+    needed = local_model_env_vars(config_path)
+    if not needed:
+        return [], None
+    missing = tuple(var for var in needed if not os.environ.get(var))
+    loaded: dict[str, str] = {}
+    if missing:
+        try:
+            loaded = envify.values_via_shell(missing, dict(os.environ))
+        except envify.EnvifyError as exc:
+            _warn(f"Could not load {', '.join(missing)} via envify", str(exc).strip())
+    merged = {**os.environ, **loaded} if loaded else None
+    source = merged if merged is not None else os.environ
+    forward_args = [arg for var in needed if source.get(var) for arg in ("-e", var)]
+    return forward_args, merged
+
+
 def _run_container(
     command: list[str], auto_mounts: tuple[tuple[Path, str, bool], ...], container_name: str,
+    env: dict[str, str] | None = None,
 ) -> int:
     monitor = _start_docker_events_monitor(container_name, time_ns())
     optional_paths = [host_path for host_path, _, _ in auto_mounts]
     try:
-        returncode, stderr_text = _run_capturing_stderr(command, optional_paths)
+        returncode, stderr_text = (
+            _run_capturing_stderr(command, optional_paths, env=env)
+            if env is not None else _run_capturing_stderr(command, optional_paths)
+        )
         if returncode:
-            retried = _retry_without_denied_mount(command, stderr_text, optional_paths, container_name)
+            retried = _retry_without_denied_mount(command, stderr_text, optional_paths, container_name, env=env)
             returncode = returncode if retried is None else retried
     finally:
         if monitor is not None:
@@ -1404,10 +1485,15 @@ def main() -> None:
     locked_roots = _lock_git_crypt_roots(lock_targets)
     _profile("git-crypt lock (targets)")
 
+    opencode_env_args: list[str] = []
+    opencode_env: dict[str, str] | None = None
     if args.opencode and args.rm is None:
+        opencode_env_args, opencode_env = load_local_model_env(OPENCODE_ROOT / OPENCODE_CONFIG)
+        _profile("load local model env")
         sync_script = OPENCODE_ROOT / "opencode" / "workspace" / ".claude" / "scripts" / "sync-local-models"
         if sync_script.is_file():
-            run([str(sync_script)], cwd=OPENCODE_ROOT)
+            run_kwargs = {"env": opencode_env} if opencode_env is not None else {}
+            run([str(sync_script)], cwd=OPENCODE_ROOT, **run_kwargs)
         _profile("sync-local-models")
 
     volume_args = (
@@ -1441,6 +1527,7 @@ def main() -> None:
         "-p", "opencode",
         "run", "--remove-orphans", "--rm",
         "--name", container_name,
+        *opencode_env_args,
         *dotfiles_volume_args,
         *volume_args,
         "-v", f"{run_dir}:{CONTAINER_CLAUDE_SESSIONS}",
@@ -1459,7 +1546,7 @@ def main() -> None:
     with _session_registry().track(record) as session:
         _install_exit_guard(session, container_name)
         session.follow(None)
-        returncode = _run_container(command, auto_mounts, container_name)
+        returncode = _run_container(command, auto_mounts, container_name, env=opencode_env)
         session.finish(_ending_signal(returncode))
     if record is None:
         shutil.rmtree(run_dir, ignore_errors=True)

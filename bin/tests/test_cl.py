@@ -2781,3 +2781,147 @@ class TestSyncFailureWarning:
         cl.warn_if_sync_failing()
 
         assert capsys.readouterr().err == ""
+
+
+class TestLocalModelEnv:
+    @staticmethod
+    def _write_config(tmp_path: Path, providers: dict) -> Path:
+        config = tmp_path / "opencode" / "config" / "opencode" / "opencode.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"provider": providers}))
+        return config
+
+    def test_should_load_envify_token_once_for_reachable_unsloth_and_forward_flag_only(
+        self, cl, tmp_path, monkeypatch
+    ):
+        config = self._write_config(tmp_path, {
+            "unsloth": {
+                "options": {
+                    "baseURL": "http://host.docker.internal:8888/v1",
+                    "apiKey": "{env:UNSLOTH_MAC_API}",
+                },
+            },
+            "ollama-cloud": {
+                "options": {
+                    "baseURL": "https://ollama.com/v1",
+                    "apiKey": "{env:OLLAMA_API_KEY}",
+                },
+            },
+        })
+        monkeypatch.delenv("UNSLOTH_MAC_API", raising=False)
+        monkeypatch.setattr(cl, "_port_is_open", lambda host, port: (host, port) == ("127.0.0.1", 8888))
+        calls = []
+        monkeypatch.setattr(
+            cl.envify, "values_via_shell",
+            lambda keys, env: (calls.append(keys), {"UNSLOTH_MAC_API": "secret-token"})[1],
+        )
+
+        forward_args, merged_env = cl.load_local_model_env(config)
+
+        assert calls == [("UNSLOTH_MAC_API",)]
+        assert forward_args == ["-e", "UNSLOTH_MAC_API"]
+        assert merged_env is not None
+        assert merged_env["UNSLOTH_MAC_API"] == "secret-token"
+
+    def test_should_skip_envify_when_unsloth_port_is_closed(self, cl, tmp_path, monkeypatch):
+        config = self._write_config(tmp_path, {
+            "unsloth": {
+                "options": {
+                    "baseURL": "http://host.docker.internal:8888/v1",
+                    "apiKey": "{env:UNSLOTH_MAC_API}",
+                },
+            },
+        })
+        monkeypatch.delenv("UNSLOTH_MAC_API", raising=False)
+        monkeypatch.setattr(cl, "_port_is_open", lambda _host, _port: False)
+        monkeypatch.setattr(cl.envify, "values_via_shell", lambda *_: pytest.fail("envify must not run"))
+
+        assert cl.load_local_model_env(config) == ([], None)
+
+    def test_should_reuse_already_exported_token_without_calling_envify(self, cl, tmp_path, monkeypatch):
+        config = self._write_config(tmp_path, {
+            "unsloth": {
+                "options": {
+                    "baseURL": "http://host.docker.internal:8888/v1",
+                    "apiKey": "{env:UNSLOTH_MAC_API}",
+                },
+            },
+        })
+        monkeypatch.setenv("UNSLOTH_MAC_API", "already-set")
+        monkeypatch.setattr(cl, "_port_is_open", lambda _host, _port: True)
+        monkeypatch.setattr(cl.envify, "values_via_shell", lambda *_: pytest.fail("envify must not run"))
+
+        assert cl.load_local_model_env(config) == (["-e", "UNSLOTH_MAC_API"], None)
+
+    def test_should_warn_and_continue_when_envify_fails(self, cl, tmp_path, monkeypatch, capsys):
+        config = self._write_config(tmp_path, {
+            "unsloth": {
+                "options": {
+                    "baseURL": "http://host.docker.internal:8888/v1",
+                    "apiKey": "{env:UNSLOTH_MAC_API}",
+                },
+            },
+        })
+        monkeypatch.delenv("UNSLOTH_MAC_API", raising=False)
+        monkeypatch.setattr(cl, "_port_is_open", lambda _host, _port: True)
+
+        def fail(_keys, _env):
+            raise cl.envify.EnvifyError("Touch ID cancelled")
+
+        monkeypatch.setattr(cl.envify, "values_via_shell", fail)
+
+        assert cl.load_local_model_env(config) == ([], None)
+        err = capsys.readouterr().err
+        assert "UNSLOTH_MAC_API" in err
+        assert "Touch ID cancelled" in err
+
+    def test_should_pass_loaded_env_to_sync_script_and_docker_compose(self, cl, tmp_path, monkeypatch):
+        project = tmp_path / "proj"
+        project.mkdir()
+        root = cl.OPENCODE_ROOT
+        sync_script = root / "opencode" / "workspace" / ".claude" / "scripts" / "sync-local-models"
+        sync_script.parent.mkdir(parents=True)
+        sync_script.write_text("#!/bin/sh\n")
+        self._write_config(root, {
+            "unsloth": {
+                "options": {
+                    "baseURL": "http://host.docker.internal:8888/v1",
+                    "apiKey": "{env:UNSLOTH_MAC_API}",
+                },
+            },
+        })
+        monkeypatch.chdir(project)
+        monkeypatch.delenv("UNSLOTH_MAC_API", raising=False)
+        monkeypatch.setattr(cl, "_port_is_open", lambda host, port: (host, port) == ("127.0.0.1", 8888))
+        monkeypatch.setattr(cl.envify, "values_via_shell", lambda _keys, _env: {"UNSLOTH_MAC_API": "tok"})
+        monkeypatch.setattr(cl, "warn_if_offline", lambda: None)
+        monkeypatch.setattr(cl, "warn_if_sync_failing", lambda: None)
+        monkeypatch.setattr(cl, "build_dotfiles_volume_args", lambda: [])
+        monkeypatch.setattr(cl, "LEONARDO_COMMONS", tmp_path / "absent1")
+        monkeypatch.setattr(cl, "LEONARDO_AI", tmp_path / "absent2")
+        monkeypatch.setattr(cl, "KEYGUARD", tmp_path / "absent3")
+        monkeypatch.setattr(cl, "DESKTOP", tmp_path / "absent4")
+        monkeypatch.setattr(cl, "DOWNLOADS", tmp_path / "absent5")
+        monkeypatch.setattr(cl, "MAC_INBOX", tmp_path / "absent6")
+        recorded = []
+
+        def fake_run(cmd, **kwargs):
+            recorded.append((cmd, kwargs.get("env")))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(cl, "run", fake_run)
+        monkeypatch.setattr(sys, "argv", ["cl", "-o"])
+
+        with pytest.raises(SystemExit, match="0"):
+            cl.main()
+
+        sync_calls = [(cmd, env) for cmd, env in recorded if cmd == [str(sync_script)]]
+        compose_calls = [(cmd, env) for cmd, env in recorded if cmd[:2] == ["docker", "compose"]]
+        assert len(sync_calls) == 1
+        assert sync_calls[0][1]["UNSLOTH_MAC_API"] == "tok"
+        assert len(compose_calls) == 1
+        assert compose_calls[0][1]["UNSLOTH_MAC_API"] == "tok"
+        compose_cmd = compose_calls[0][0]
+        idx = compose_cmd.index("-e")
+        assert compose_cmd[idx:idx + 2] == ["-e", "UNSLOTH_MAC_API"]
+        assert "tok" not in compose_cmd
