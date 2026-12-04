@@ -107,6 +107,7 @@ brew "vim"
 brew "watch"
 brew "websocat"
 brew "wget"
+brew "xcodegen"
 brew "xsv"
 brew "xz" # Required by many tools
 brew "yq"
