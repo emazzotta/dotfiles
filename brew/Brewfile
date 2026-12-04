@@ -168,4 +168,5 @@ cask "xquartz"
 mas "Affinity Photo", id: 824183456 # Download manually from purchases
 mas "Shazam", id: 897118787
 mas "WireGuard", id: 1451685025
+mas "Xcode", id: 497799835
 mas "Yubico Authenticator", id: 1497506650
