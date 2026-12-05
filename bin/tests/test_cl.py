@@ -228,22 +228,16 @@ class TestBuildEntrypointInvocation:
         entrypoint, _plugin_args, _entrypoint_args = cl.build_entrypoint_invocation(self.args(opencode=True), [], ELSEWHERE)
         assert entrypoint == "opencode"
 
-    def test_should_start_opencode_with_a_server_web_terminal_can_follow(self, cl):
+    def test_should_forward_session_and_args_to_opencode_without_port(self, cl):
         _entrypoint, _plugin_args, entrypoint_args = cl.build_entrypoint_invocation(
             self.args(opencode=True, resume=OPENCODE_SESSION_ID), ["--model", "big"], ELSEWHERE)
-        assert entrypoint_args == ["--session", OPENCODE_SESSION_ID, "--model", "big", "--port", "0"]
-
-    @pytest.mark.parametrize("port_args", [["--port", "4097"], ["--port=4097"]])
-    def test_should_keep_the_port_the_caller_chose(self, cl, port_args):
-        _entrypoint, _plugin_args, entrypoint_args = cl.build_entrypoint_invocation(self.args(opencode=True), port_args, ELSEWHERE)
-        assert entrypoint_args == port_args
+        assert entrypoint_args == ["--session", OPENCODE_SESSION_ID, "--model", "big"]
 
     @pytest.mark.parametrize(("claude_args", "expected"), [
-        ([], ["deploy", "--", "--port", "0"]),
-        (["-f", "--", "--model", "big"], ["deploy", "-f", "--", "--model", "big", "--port", "0"]),
-        (["--", "--port", "4097"], ["deploy", "--", "--port", "4097"]),
-    ], ids=["alone", "after-forwarded-args", "caller-port"])
-    def test_should_hand_the_server_port_through_the_opencode_picker(self, cl, claude_args, expected):
+        ([], ["deploy"]),
+        (["-f", "--", "--model", "big"], ["deploy", "-f", "--", "--model", "big"]),
+    ], ids=["alone", "with-forwarded-args"])
+    def test_should_pass_search_and_args_through_the_opencode_picker(self, cl, claude_args, expected):
         entrypoint, _plugin_args, entrypoint_args = cl.build_entrypoint_invocation(
             self.args(opencode=True, resume="deploy"), claude_args, ELSEWHERE)
         assert (entrypoint, entrypoint_args) == ("opencode-resume", expected)
