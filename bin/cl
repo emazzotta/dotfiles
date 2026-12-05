@@ -16,6 +16,7 @@ import sys
 import threading
 import importlib.util
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -294,6 +295,10 @@ LOCAL_MODEL_PORTS = (11434, 1234, 8888)
 LOCAL_PROVIDER_HOSTS = ("host.docker.internal", "localhost", "127.0.0.1")
 LOCAL_PORT_PROBE_TIMEOUT_S = 0.5
 ENV_REF_PATTERN = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
+OPEN_MODEL_DEFAULT_AUTOCOMPACT_MAX = 300_000
+OPEN_MODEL_AUTOCOMPACT_MIN = 32_000
+OPEN_MODEL_AUTOCOMPACT_RATIO = 0.8
+CONTAINER_OPENCODE_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
 COMPOSE_FILE = OPENCODE_ROOT / "docker-compose.yml"
 LEONARDO_PROJECTS = Path.home() / "Projects" / "leo-productions"
 LEONARDO_COMMONS = LEONARDO_PROJECTS / "leonardo-commons"
@@ -854,6 +859,8 @@ def _without_session_choice(claude_args: list[str]) -> list[str]:
 
 def restore_args(args: argparse.Namespace, claude_args: list[str]) -> list[str]:
     """The cl arguments that relaunch this session the way it was started, minus how it was picked."""
+    local = getattr(args, "local", None)
+    local_args = (["-l", local] if local else ["-l"]) if local is not None else []
     return [
         *(flag for file in args.files for flag in ("-f", file)),
         *(flag for path in args.paths for flag in ("-p", str(path))),
@@ -861,6 +868,7 @@ def restore_args(args: argparse.Namespace, claude_args: list[str]) -> list[str]:
         *(["-n"] if args.no_skip else []),
         *(["-s"] if args.skip else []),
         *(["--git-ignore-mount"] if args.git_ignore_mount else []),
+        *local_args,
         *autocompact_args(args),
         *_without_session_choice(claude_args),
     ]
@@ -1174,7 +1182,12 @@ def autocompact_args(args: argparse.Namespace) -> list[str]:
     return ["--autocompact", window] if window else []
 
 
-def build_session_settings_args(launch_dirs: list[Path], opt_ins: list[str]) -> list[str]:
+def build_session_settings_args(
+    launch_dirs: list[Path],
+    opt_ins: list[str],
+    local_model: OpenModel | None = None,
+    has_autocompact: bool = False,
+) -> list[str]:
     """User settings keep these sets off; a Leonardo launch or --with turns them on for that session only. Claude keeps the last --settings, so they share one."""
     settings: dict = {}
     if is_leonardo_launch(launch_dirs):
@@ -1182,6 +1195,13 @@ def build_session_settings_args(launch_dirs: list[Path], opt_ins: list[str]) -> 
     for name in opt_ins:
         for key, value in OPT_IN_SETS[name].items():
             settings[key] = {**settings.get(key, {}), **value} if isinstance(value, dict) else value
+    if local_model is not None:
+        settings["advisorModel"] = ""
+        if not has_autocompact and local_model.context_limit and local_model.context_limit < OPEN_MODEL_DEFAULT_AUTOCOMPACT_MAX:
+            settings["autoCompactWindow"] = max(
+                OPEN_MODEL_AUTOCOMPACT_MIN,
+                int(local_model.context_limit * OPEN_MODEL_AUTOCOMPACT_RATIO),
+            )
     return ["--settings", json.dumps(settings)] if settings else []
 
 
@@ -1200,9 +1220,21 @@ def forward_to_opencode(picker_args: list[str]) -> list[str]:
     return [*picker_args[:split], *with_opencode_server(picker_args[split:])]
 
 
-def build_entrypoint_invocation(args, claude_args: list[str], pwd: Path) -> tuple[str, list[str], list[str]]:
+def _with_open_model_flag(claude_args: list[str], local_model: OpenModel | None) -> list[str]:
+    if local_model is None:
+        return claude_args
+    if any(arg == "--model" or arg.startswith("--model=") for arg in claude_args):
+        return claude_args
+    return ["--model", local_model.model_id, *claude_args]
+
+
+def build_entrypoint_invocation(
+    args, claude_args: list[str], pwd: Path, local_model: OpenModel | None = None,
+) -> tuple[str, list[str], list[str]]:
     """Resolve which tool to run and with what, independent of how it gets run."""
-    permission_args = build_permission_args(args.no_skip, args.skip)
+    default_skip = args.skip or (local_model is not None and not args.no_skip)
+    permission_args = build_permission_args(args.no_skip, default_skip)
+    effective_claude_args = _with_open_model_flag(claude_args, local_model)
 
     session_id = resolve_session_id(args.resume, args.opencode)
     scope_args = ["-a"] if args.all_projects else []
@@ -1235,19 +1267,24 @@ def build_entrypoint_invocation(args, claude_args: list[str], pwd: Path) -> tupl
         entrypoint = "claude-resume"
         entrypoint_args = [*search_args, *scope_args]
     else:
-        entrypoint = "claude-route" if not session_id and routes_by_prompt(claude_args) else "claude"
-        resume_args = ["--resume", session_id] if session_id else build_session_id_args(claude_args)
-        entrypoint_args = [*permission_args, *resume_args, *claude_args]
+        entrypoint = "claude-route" if not session_id and routes_by_prompt(effective_claude_args) else "claude"
+        resume_args = ["--resume", session_id] if session_id else build_session_id_args(effective_claude_args)
+        entrypoint_args = [*permission_args, *resume_args, *effective_claude_args]
 
     plugin_args = []
     if entrypoint in (*CLAUDE_ENTRYPOINTS, "claude-resume"):
         plugin_args = [
-            *build_session_settings_args(args.paths or [pwd], getattr(args, "opt_in", [])),
+            *build_session_settings_args(
+                args.paths or [pwd],
+                getattr(args, "opt_in", []),
+                local_model=local_model,
+                has_autocompact=bool(getattr(args, "autocompact", None)),
+            ),
             *autocompact_args(args),
         ]
 
     if entrypoint == "claude-resume":
-        forwarded = [*permission_args, *plugin_args, *claude_args]
+        forwarded = [*permission_args, *plugin_args, *effective_claude_args]
         if forwarded:
             entrypoint_args = [*entrypoint_args, "--", *forwarded]
         plugin_args = []
@@ -1255,10 +1292,12 @@ def build_entrypoint_invocation(args, claude_args: list[str], pwd: Path) -> tupl
     return entrypoint, plugin_args, entrypoint_args
 
 
-def _run_tracked(command: list[str], record: session_registry.SessionRecord | None) -> int:
+def _run_tracked(
+    command: list[str], record: session_registry.SessionRecord | None, env: dict[str, str] | None = None,
+) -> int:
     with _session_registry().track(record) as session:
         _install_exit_guard(session)
-        process = Popen(command)
+        process = Popen(command, env=env) if env is not None else Popen(command)
         session.follow(process.pid)
         returncode = process.wait()
         session.finish(session_registry.signal_of(returncode))
@@ -1268,6 +1307,7 @@ def _run_tracked(command: list[str], record: session_registry.SessionRecord | No
 def run_in_place(
     entrypoint: str, plugin_args: list[str], entrypoint_args: list[str],
     record: session_registry.SessionRecord | None = None,
+    env: dict[str, str] | None = None,
 ) -> None:
     """Run the tool directly instead of launching a container around it.
 
@@ -1290,10 +1330,177 @@ def run_in_place(
         os.chdir(CONTAINER_WORKSPACE)
     command = [entrypoint, *plugin_args, *entrypoint_args]
     if entrypoint in TRACKED_ENTRYPOINTS:
-        returncode = _run_tracked(command, record)
+        returncode = _run_tracked(command, record, env=env)
         note_when_nothing_to_resume(entrypoint, entrypoint_args)
         sys.exit(returncode)
+    if env is not None:
+        os.execvpe(entrypoint, command, env)
     os.execvp(entrypoint, command)
+
+
+@dataclass(frozen=True)
+class OpenModel:
+    provider: str
+    provider_name: str
+    model_id: str
+    display_name: str
+    base_url: str
+    api_key_env: str | None = None
+    context_limit: int | None = None
+
+    @property
+    def spec(self) -> str:
+        return f"{self.provider}/{self.model_id}"
+
+
+def _anthropic_base_url(base_url: str) -> str:
+    cleaned = base_url.rstrip("/")
+    return cleaned[:-3] if cleaned.endswith("/v1") else cleaned
+
+
+def _extract_env_ref(api_key: object) -> str | None:
+    if not isinstance(api_key, str):
+        return None
+    match = ENV_REF_PATTERN.fullmatch(api_key)
+    return match.group(1) if match else None
+
+
+def _context_limit(meta: object) -> int | None:
+    if not isinstance(meta, dict):
+        return None
+    limit = meta.get("limit")
+    if not isinstance(limit, dict):
+        return None
+    context = limit.get("context")
+    return context if isinstance(context, int) and context > 0 else None
+
+
+def _provider_models(provider_key: str, provider: object) -> list[OpenModel]:
+    if not isinstance(provider, dict):
+        return []
+    options = provider.get("options")
+    models = provider.get("models")
+    if not isinstance(options, dict) or not isinstance(models, dict):
+        return []
+    base_url = options.get("baseURL")
+    if not isinstance(base_url, str) or not base_url.strip():
+        return []
+    anthropic_url = _anthropic_base_url(base_url)
+    api_key_env = _extract_env_ref(options.get("apiKey"))
+    provider_name = provider.get("name") if isinstance(provider.get("name"), str) else provider_key
+    result: list[OpenModel] = []
+    for model_id, meta in models.items():
+        if not isinstance(model_id, str):
+            continue
+        display_name = meta.get("name") if isinstance(meta, dict) and isinstance(meta.get("name"), str) else model_id
+        result.append(OpenModel(
+            provider=provider_key,
+            provider_name=provider_name,
+            model_id=model_id,
+            display_name=display_name,
+            base_url=anthropic_url,
+            api_key_env=api_key_env,
+            context_limit=_context_limit(meta),
+        ))
+    return result
+
+
+def load_open_models(config_path: Path) -> list[OpenModel]:
+    try:
+        data = json.loads(config_path.read_text())
+    except (OSError, ValueError):
+        return []
+    providers = data.get("provider")
+    if not isinstance(providers, dict):
+        return []
+    models: list[OpenModel] = []
+    for provider_key, provider in providers.items():
+        models.extend(_provider_models(provider_key, provider))
+    return models
+
+
+def _match_open_models(models: list[OpenModel], query: str) -> list[OpenModel]:
+    needle = query.strip().lower()
+    exact = [m for m in models if needle in (m.spec.lower(), m.model_id.lower())]
+    if exact:
+        return exact
+    return [
+        m for m in models
+        if needle in f"{m.spec} {m.display_name} {m.provider_name}".lower()
+    ]
+
+
+def _pick_open_model_fzf(models: list[OpenModel], query: str) -> OpenModel:
+    if shutil.which("fzf") is None:
+        print("Error: fzf is required for interactive model selection; pass a model query to -l", file=sys.stderr)
+        sys.exit(1)
+    by_spec = {m.spec: m for m in models}
+    rows = "\n".join(f"{m.spec}\t{m.display_name} ({m.provider_name})" for m in models)
+    cmd = ["fzf", "--prompt=Open model> ", "--height=40%", "--reverse", "--delimiter=\t", "--with-nth=1,2"]
+    if query:
+        cmd.extend(["--query", query])
+    result = run(cmd, input=rows, stdout=PIPE, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        sys.exit(1)
+    selected_spec = result.stdout.strip().split("\t", 1)[0]
+    return by_spec[selected_spec]
+
+
+def select_open_model(models: list[OpenModel], query: str) -> OpenModel:
+    if not models:
+        print("Error: No open models found in opencode.json", file=sys.stderr)
+        sys.exit(1)
+    if not query:
+        return _pick_open_model_fzf(models, "")
+    matches = _match_open_models(models, query)
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        available = ", ".join(m.spec for m in models)
+        print(f"Error: No open model matched '{query}'. Available: {available}", file=sys.stderr)
+        sys.exit(1)
+    return _pick_open_model_fzf(matches, query)
+
+
+def _resolve_open_model_token(choice: OpenModel, source_env: dict[str, str]) -> tuple[str, dict[str, str]]:
+    if choice.api_key_env is None:
+        return choice.provider, source_env
+    existing = source_env.get(choice.api_key_env)
+    if existing:
+        return existing, source_env
+    try:
+        loaded = envify.values_via_shell((choice.api_key_env,), source_env)
+    except envify.EnvifyError as exc:
+        print(f"Error: Could not load {choice.api_key_env} via envify: {exc}", file=sys.stderr)
+        sys.exit(1)
+    token = loaded.get(choice.api_key_env, "")
+    if not token:
+        print(f"Error: {choice.api_key_env} is empty or could not be loaded", file=sys.stderr)
+        sys.exit(1)
+    return token, {**source_env, **loaded}
+
+
+def build_open_model_env(choice: OpenModel, base_env: dict[str, str] | None) -> tuple[list[str], dict[str, str]]:
+    source_env = dict(base_env) if base_env is not None else dict(os.environ)
+    token, merged = _resolve_open_model_token(choice, source_env)
+    overrides = {
+        "ANTHROPIC_BASE_URL": choice.base_url,
+        "ANTHROPIC_AUTH_TOKEN": token,
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": choice.model_id,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": choice.model_id,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": choice.model_id,
+        "CLAUDE_CODE_SUBAGENT_MODEL": choice.model_id,
+        "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    forward_args = [arg for key in overrides for arg in ("-e", key)]
+    return forward_args, {**merged, **overrides}
+
+
+def _open_model_config_path() -> Path:
+    repo_config = OPENCODE_ROOT / OPENCODE_CONFIG
+    return repo_config if repo_config.is_file() else CONTAINER_OPENCODE_CONFIG
 
 
 def _local_provider_endpoint(provider: object) -> tuple[str, int, str] | None:
@@ -1384,7 +1591,7 @@ def _run_container(
 def main() -> None:
     pwd = Path.cwd()
 
-    parser = argparse.ArgumentParser(prog="cl", usage="cl [-f FILE]... [-p PATH]... [-x EXCLUDE]... [-n | -s] [-r [SESSION]] [-a] [--with SETS] [--autocompact WINDOW] [CLAUDE_ARGS...]")
+    parser = argparse.ArgumentParser(prog="cl", usage="cl [-f FILE]... [-p PATH]... [-x EXCLUDE]... [-n | -s] [-l [MODEL]] [-r [SESSION]] [-a] [--with SETS] [--autocompact WINDOW] [CLAUDE_ARGS...]")
     parser.add_argument("-f", "--file", dest="files", action="append", default=[], metavar="FILE")
     parser.add_argument(
         "-p", "--path",
@@ -1412,6 +1619,11 @@ def main() -> None:
     parser.add_argument("-o", "--opencode", action="store_true", default=False, help="run opencode instead of claude")
     parser.add_argument("-g", "--agy", action="store_true", default=False, help="run agy (Antigravity CLI) instead of claude")
     parser.add_argument("-m", "--hermes", action="store_true", default=False, help="run hermes agent")
+    parser.add_argument(
+        "-l", "--local",
+        dest="local", nargs="?", const="", default=None, metavar="MODEL",
+        help="run claude against an open model from opencode.json (optional query, or interactive picker)",
+    )
     parser.add_argument(
         "-r", "--resume",
         nargs="?", const="", default=None, metavar="SESSION",
@@ -1466,10 +1678,25 @@ def main() -> None:
         parser.error("-g/--agy and -o/--opencode are mutually exclusive")
     if args.agy and (args.rm is not None or args.convert):
         parser.error("--rm and --convert work on claude and opencode sessions, not on agy conversations")
+    if args.local is not None and (args.opencode or args.agy or args.hermes):
+        parser.error("-l/--local runs claude against an open model; cannot combine with -o, -g, or -m")
+    if args.local is not None and (args.rm is not None or args.convert):
+        parser.error("-l/--local cannot be combined with --rm or --convert")
 
     if not (IS_DARWIN and OPENCODE_ROOT.is_dir()):
-        invocation = build_entrypoint_invocation(args, claude_args, pwd)
-        run_in_place(*invocation, build_session_record(args, claude_args, invocation, pwd))
+        local_model: OpenModel | None = None
+        local_env: dict[str, str] | None = None
+        if args.local is not None:
+            local_model = select_open_model(load_open_models(_open_model_config_path()), args.local)
+            args.local = local_model.spec
+            _note(f"Using {local_model.spec} ({local_model.base_url})")
+            _, local_env = build_open_model_env(local_model, None)
+        invocation = build_entrypoint_invocation(args, claude_args, pwd, local_model=local_model)
+        record = build_session_record(args, claude_args, invocation, pwd)
+        if local_env is not None:
+            run_in_place(*invocation, record, env=local_env)
+        else:
+            run_in_place(*invocation, record)
 
     _profile("argparse")
 
@@ -1487,7 +1714,8 @@ def main() -> None:
 
     opencode_env_args: list[str] = []
     opencode_env: dict[str, str] | None = None
-    if args.opencode and args.rm is None:
+    local_model: OpenModel | None = None
+    if (args.opencode and args.rm is None) or args.local is not None:
         opencode_env_args, opencode_env = load_local_model_env(OPENCODE_ROOT / OPENCODE_CONFIG)
         _profile("load local model env")
         sync_script = OPENCODE_ROOT / "opencode" / "workspace" / ".claude" / "scripts" / "sync-local-models"
@@ -1495,6 +1723,13 @@ def main() -> None:
             run_kwargs = {"env": opencode_env} if opencode_env is not None else {}
             run([str(sync_script)], cwd=OPENCODE_ROOT, **run_kwargs)
         _profile("sync-local-models")
+    if args.local is not None:
+        local_model = select_open_model(load_open_models(OPENCODE_ROOT / OPENCODE_CONFIG), args.local)
+        args.local = local_model.spec
+        _note(f"Using {local_model.spec} ({local_model.base_url})")
+        model_env_args, opencode_env = build_open_model_env(local_model, opencode_env)
+        opencode_env_args = [*opencode_env_args, *model_env_args]
+        _profile("select open model")
 
     volume_args = (
         [] if without_project
@@ -1518,7 +1753,7 @@ def main() -> None:
     run_dir = claude_run_dir()
     sync_transcripts((args.resume is not None or args.all_projects) and not args.agy)
     _profile("transcript sync")
-    invocation = build_entrypoint_invocation(args, claude_args, pwd)
+    invocation = build_entrypoint_invocation(args, claude_args, pwd, local_model=local_model)
     entrypoint, plugin_args, entrypoint_args = invocation
     _profile("plugin dir scan")
     command = [

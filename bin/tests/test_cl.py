@@ -2925,3 +2925,252 @@ class TestLocalModelEnv:
         idx = compose_cmd.index("-e")
         assert compose_cmd[idx:idx + 2] == ["-e", "UNSLOTH_MAC_API"]
         assert "tok" not in compose_cmd
+
+
+class TestOpenModelClaude:
+    def _write_config(self, root: Path, providers: dict) -> Path:
+        config = root / "opencode" / "config" / "opencode" / "opencode.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"provider": providers}))
+        return config
+
+    def _sample_providers(self) -> dict:
+        return {
+            "ollama": {
+                "name": "Ollama (local)",
+                "options": {"baseURL": "http://host.docker.internal:11434/v1"},
+                "models": {"qwen3-coder": {"name": "Qwen 3 Coder"}},
+            },
+            "ollama-remote": {
+                "name": "Ollama Remote",
+                "options": {"baseURL": "http://192.168.0.61:11434/v1"},
+                "models": {
+                    "gemma4:e4b": {"name": "Gemma 4 (e4b 8B)"},
+                    "gemma4:e2b": {"name": "Gemma 4 (e2b 5B)"},
+                },
+            },
+            "lm-studio": {
+                "name": "LM Studio (local)",
+                "options": {"baseURL": "http://host.docker.internal:1234/v1"},
+                "models": {"gemma-4-26b": {"name": "Gemma 4 26B"}},
+            },
+            "unsloth": {
+                "name": "Unsloth (local)",
+                "options": {
+                    "baseURL": "http://host.docker.internal:8888/v1",
+                    "apiKey": "{env:UNSLOTH_MAC_API}",
+                },
+                "models": {
+                    "unsloth/Qwen4-35B": {
+                        "name": "Qwen4 35B",
+                        "limit": {"context": 200000, "output": 32768},
+                    },
+                },
+            },
+            "ollama-cloud": {
+                "name": "Ollama Cloud",
+                "options": {
+                    "baseURL": "https://ollama.com/v1",
+                    "apiKey": "{env:OLLAMA_API_KEY}",
+                },
+                "models": {"kimi-k2.5:cloud": {"name": "Kimi K2.5 (cloud)"}},
+            },
+        }
+
+    def test_should_load_all_providers_and_strip_v1_from_base_url(self, cl, tmp_path):
+        config = self._write_config(tmp_path, self._sample_providers())
+
+        models = cl.load_open_models(config)
+        by_spec = {m.spec: m for m in models}
+
+        assert set(by_spec) == {
+            "ollama/qwen3-coder",
+            "ollama-remote/gemma4:e4b",
+            "ollama-remote/gemma4:e2b",
+            "lm-studio/gemma-4-26b",
+            "unsloth/unsloth/Qwen4-35B",
+            "ollama-cloud/kimi-k2.5:cloud",
+        }
+        assert by_spec["ollama/qwen3-coder"].base_url == "http://host.docker.internal:11434"
+        assert by_spec["unsloth/unsloth/Qwen4-35B"].base_url == "http://host.docker.internal:8888"
+        assert by_spec["unsloth/unsloth/Qwen4-35B"].api_key_env == "UNSLOTH_MAC_API"
+        assert by_spec["unsloth/unsloth/Qwen4-35B"].context_limit == 200000
+        assert by_spec["ollama-cloud/kimi-k2.5:cloud"].base_url == "https://ollama.com"
+        assert by_spec["ollama-cloud/kimi-k2.5:cloud"].api_key_env == "OLLAMA_API_KEY"
+
+    def test_should_select_unique_substring_without_fzf(self, cl, tmp_path, monkeypatch):
+        models = cl.load_open_models(self._write_config(tmp_path, self._sample_providers()))
+        monkeypatch.setattr(cl, "_pick_open_model_fzf", lambda *_: pytest.fail("fzf must not run"))
+
+        choice = cl.select_open_model(models, "kimi")
+
+        assert choice.provider == "ollama-cloud"
+        assert choice.model_id == "kimi-k2.5:cloud"
+
+    def test_should_open_fzf_with_query_when_multiple_models_match(self, cl, tmp_path, monkeypatch):
+        models = cl.load_open_models(self._write_config(tmp_path, self._sample_providers()))
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append((cmd, kwargs.get("input", "")))
+            return SimpleNamespace(returncode=0, stdout="ollama-remote/gemma4:e4b\tGemma 4 (e4b 8B) (Ollama Remote)\n")
+
+        monkeypatch.setattr(cl.shutil, "which", lambda name: "/usr/bin/fzf" if name == "fzf" else None)
+        monkeypatch.setattr(cl, "run", fake_run)
+
+        choice = cl.select_open_model(models, "gemma")
+
+        assert choice.spec == "ollama-remote/gemma4:e4b"
+        assert "--query" in seen[0][0]
+        assert "gemma" in seen[0][0]
+        assert "ollama/qwen3-coder" not in seen[0][1]
+
+    def test_should_fail_listing_available_models_when_query_has_no_match(self, cl, tmp_path, capsys):
+        models = cl.load_open_models(self._write_config(tmp_path, self._sample_providers()))
+
+        with pytest.raises(SystemExit, match="1"):
+            cl.select_open_model(models, "nonexistent")
+
+        err = capsys.readouterr().err
+        assert "nonexistent" in err
+        assert "ollama/qwen3-coder" in err
+
+    def test_should_build_open_model_env_without_envify_for_no_auth_provider(self, cl, tmp_path, monkeypatch):
+        models = cl.load_open_models(self._write_config(tmp_path, self._sample_providers()))
+        choice = next(m for m in models if m.provider == "lm-studio")
+        monkeypatch.setattr(cl.envify, "values_via_shell", lambda *_: pytest.fail("envify must not run"))
+
+        forward_args, env = cl.build_open_model_env(choice, {})
+
+        assert env["ANTHROPIC_BASE_URL"] == "http://host.docker.internal:1234"
+        assert env["ANTHROPIC_AUTH_TOKEN"] == "lm-studio"
+        assert env["ANTHROPIC_API_KEY"] == ""
+        assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "gemma-4-26b"
+        assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "gemma-4-26b"
+        assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "gemma-4-26b"
+        assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "gemma-4-26b"
+        assert env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
+        assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+        assert "-e" in forward_args
+        assert "ANTHROPIC_AUTH_TOKEN" in forward_args
+        assert "lm-studio" not in forward_args
+
+    def test_should_load_cloud_api_key_via_envify_only_when_selected(self, cl, tmp_path, monkeypatch):
+        models = cl.load_open_models(self._write_config(tmp_path, self._sample_providers()))
+        choice = next(m for m in models if m.provider == "ollama-cloud")
+        calls = []
+        monkeypatch.setattr(
+            cl.envify, "values_via_shell",
+            lambda keys, _env: (calls.append(keys), {"OLLAMA_API_KEY": "cloud-secret"})[1],
+        )
+
+        forward_args, env = cl.build_open_model_env(choice, {})
+
+        assert calls == [("OLLAMA_API_KEY",)]
+        assert env["ANTHROPIC_BASE_URL"] == "https://ollama.com"
+        assert env["ANTHROPIC_AUTH_TOKEN"] == "cloud-secret"
+        assert "cloud-secret" not in forward_args
+
+    def test_should_default_to_skip_permissions_and_override_settings_for_open_model(self, cl, tmp_path):
+        choice = cl.OpenModel(
+            provider="unsloth",
+            provider_name="Unsloth (local)",
+            model_id="unsloth/Qwen4-35B",
+            display_name="Qwen4 35B",
+            base_url="http://host.docker.internal:8888",
+            api_key_env="UNSLOTH_MAC_API",
+            context_limit=200000,
+        )
+        args = SimpleNamespace(
+            paths=[], files=[], excludes=[], no_skip=False, skip=False,
+            opencode=False, agy=False, hermes=False, resume=None, all_projects=False,
+            rm=None, convert=False, opt_in=[], autocompact=None, local=choice.spec,
+        )
+
+        entrypoint, plugin_args, entrypoint_args = cl.build_entrypoint_invocation(
+            args, ["fix the bug"], tmp_path, local_model=choice,
+        )
+
+        assert entrypoint == "claude"
+        assert "--dangerously-skip-permissions" in entrypoint_args
+        assert "--model" in entrypoint_args
+        assert entrypoint_args[entrypoint_args.index("--model") + 1] == "unsloth/Qwen4-35B"
+        settings = json.loads(plugin_args[plugin_args.index("--settings") + 1])
+        assert settings["advisorModel"] == ""
+        assert settings["autoCompactWindow"] == 160000
+
+    def test_should_allow_no_skip_to_override_open_model_default_permissions(self, cl, tmp_path):
+        choice = cl.OpenModel(
+            provider="ollama",
+            provider_name="Ollama",
+            model_id="qwen3-coder",
+            display_name="Qwen 3 Coder",
+            base_url="http://host.docker.internal:11434",
+        )
+        args = SimpleNamespace(
+            paths=[], files=[], excludes=[], no_skip=True, skip=False,
+            opencode=False, agy=False, hermes=False, resume=None, all_projects=False,
+            rm=None, convert=False, opt_in=[], autocompact=None, local=choice.spec,
+        )
+
+        _entrypoint, _plugin_args, entrypoint_args = cl.build_entrypoint_invocation(
+            args, [], tmp_path, local_model=choice,
+        )
+
+        assert "--permission-mode" in entrypoint_args
+        assert "manual" in entrypoint_args
+        assert "--dangerously-skip-permissions" not in entrypoint_args
+
+    @pytest.mark.parametrize("bad_flag", ["-o", "-g", "-m", "--rm", "--convert"])
+    def test_should_reject_local_combined_with_incompatible_flags(self, cl, monkeypatch, bad_flag):
+        monkeypatch.setattr(sys, "argv", ["cl", "-l", bad_flag])
+
+        with pytest.raises(SystemExit, match="2"):
+            cl.main()
+
+    def test_should_wire_open_model_into_docker_compose_without_leaking_token_in_argv(self, cl, tmp_path, monkeypatch):
+        project = tmp_path / "proj"
+        project.mkdir()
+        root = cl.OPENCODE_ROOT
+        sync_script = root / "opencode" / "workspace" / ".claude" / "scripts" / "sync-local-models"
+        sync_script.parent.mkdir(parents=True)
+        sync_script.write_text("#!/bin/sh\n")
+        self._write_config(root, self._sample_providers())
+        monkeypatch.chdir(project)
+        monkeypatch.delenv("UNSLOTH_MAC_API", raising=False)
+        monkeypatch.setattr(cl, "_port_is_open", lambda host, port: (host, port) == ("127.0.0.1", 8888))
+        monkeypatch.setattr(cl.envify, "values_via_shell", lambda _keys, _env: {"UNSLOTH_MAC_API": "secret-tok"})
+        monkeypatch.setattr(cl, "warn_if_offline", lambda: None)
+        monkeypatch.setattr(cl, "warn_if_sync_failing", lambda: None)
+        monkeypatch.setattr(cl, "build_dotfiles_volume_args", lambda: [])
+        monkeypatch.setattr(cl, "LEONARDO_COMMONS", tmp_path / "absent1")
+        monkeypatch.setattr(cl, "LEONARDO_AI", tmp_path / "absent2")
+        monkeypatch.setattr(cl, "KEYGUARD", tmp_path / "absent3")
+        monkeypatch.setattr(cl, "DESKTOP", tmp_path / "absent4")
+        monkeypatch.setattr(cl, "DOWNLOADS", tmp_path / "absent5")
+        monkeypatch.setattr(cl, "MAC_INBOX", tmp_path / "absent6")
+        recorded = []
+
+        def fake_run(cmd, **kwargs):
+            recorded.append((cmd, kwargs.get("env")))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(cl, "run", fake_run)
+        monkeypatch.setattr(sys, "argv", ["cl", "-l", "Qwen4-35B"])
+
+        with pytest.raises(SystemExit, match="0"):
+            cl.main()
+
+        sync_calls = [(cmd, env) for cmd, env in recorded if cmd == [str(sync_script)]]
+        compose_calls = [(cmd, env) for cmd, env in recorded if cmd[:2] == ["docker", "compose"]]
+        assert len(sync_calls) == 1
+        assert len(compose_calls) == 1
+        compose_cmd, compose_env = compose_calls[0]
+        assert compose_env["ANTHROPIC_BASE_URL"] == "http://host.docker.internal:8888"
+        assert compose_env["ANTHROPIC_AUTH_TOKEN"] == "secret-tok"
+        assert compose_env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "unsloth/Qwen4-35B"
+        assert "secret-tok" not in compose_cmd
+        assert "--dangerously-skip-permissions" in compose_cmd
+        assert "claude" in compose_cmd
+        assert "--model" in compose_cmd
+        assert compose_cmd[compose_cmd.index("--model") + 1] == "unsloth/Qwen4-35B"
