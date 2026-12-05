@@ -56,6 +56,7 @@ OPENER: Final = "open"
 FORGE_TOKEN_HELPER: Final = "keyguard-forge-token"
 CHECKBOXES: Final = ("--no-limit", "--cursor-prefix", "[ ] ", "--selected-prefix", "[x] ",
                      "--unselected-prefix", "[ ] ")
+MERGE_PASSING: Final = "Merge all passing"
 MERGE_PICKED: Final = "Merge individually"
 REBASE_ALL: Final = "Request rebase"
 OPEN_ALL: Final = "Open all"
@@ -86,7 +87,7 @@ class Verb(Enum):
 GITLAB_PIPELINE_OUTCOMES: Final = {"success": Pipeline.PASSED, "skipped": Pipeline.NONE,
                                    "failed": Pipeline.FAILED, "canceled": Pipeline.FAILED}
 MERGE_TIERS: Final = (
-    ("Merge all passing", frozenset({Pipeline.PASSED})),
+    (MERGE_PASSING, frozenset({Pipeline.PASSED})),
     ("Merge all not failing", frozenset({Pipeline.PASSED, Pipeline.NONE, Pipeline.RUNNING})),
     ("Merge all incl. failing", frozenset(Pipeline)),
 )
@@ -255,6 +256,7 @@ class Action:
     verb: Verb
     targets: tuple[Pending, ...]
     pick_header: str = ""
+    rebases: tuple[Pending, ...] = ()
 
 
 def remote_slug(url: str) -> str:
@@ -394,7 +396,12 @@ def merge_tiers(offered: list[Pending]) -> dict[str, Action]:
 
 
 def menu(offered: list[Pending], outdated: list[Pending]) -> dict[str, Action]:
-    options = merge_tiers(offered)
+    options: dict[str, Action] = {}
+    passing = tuple(pending for pending in offered if pending[1].pipeline is Pipeline.PASSED)
+    if passing and outdated:
+        options[f"{MERGE_PASSING} ({len(passing)}) and rebase ({len(outdated)})"] = Action(
+            Verb.MERGE, passing, rebases=tuple(outdated))
+    options.update(merge_tiers(offered))
     if offered:
         options[MERGE_PICKED] = Action(Verb.MERGE, tuple(offered), "Merge which?")
     if outdated:
@@ -443,18 +450,18 @@ def follow_up(action: Action, targets: list[Pending], outdated: list[Pending]) -
     return []
 
 
-def choose(offered: list[Pending], outdated: list[Pending]) -> tuple[int, list[Pending]]:
+def choose(offered: list[Pending], outdated: list[Pending]) -> tuple[int, list[Pending], list[Pending]]:
     while offered or outdated:
         options = menu(offered, outdated)
         answer, chosen = gum_choose(menu_header(offered, outdated), options)
         if answer:
-            return answer, []
+            return answer, [], []
         action = options[chosen[0] if chosen else SKIP]
         answer, targets = selection(action)
         if answer or action.verb is Verb.MERGE:
-            return answer, targets
+            return answer, targets, list(action.rebases)
         outdated = follow_up(action, targets, outdated)
-    return 0, []
+    return 0, [], []
 
 
 def merge(repo: Repo, merge_request: MergeRequest) -> None:
@@ -542,10 +549,12 @@ def main(argv: list[str]) -> int:
     if not offered and not outdated:
         success("Nothing to merge.")
         return 0
-    answer, chosen = choose(offered, outdated)
+    answer, to_merge, to_rebase = choose(offered, outdated)
     if answer:
         return 0 if answer == PROMPT_DECLINED else answer
-    return merge_all(chosen) if chosen else 0
+    merge_exit = merge_all(to_merge) if to_merge else 0
+    rebase_exit = request_rebases(to_rebase) if to_rebase else 0
+    return 1 if merge_exit or rebase_exit else 0
 
 
 if __name__ == "__main__":

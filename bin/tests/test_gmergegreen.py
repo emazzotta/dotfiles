@@ -415,11 +415,53 @@ def should_request_the_rebases_and_ask_again_for_what_is_left_to_merge(run, repo
     assert rebase_requests(calls) == ["pr edit 2 --body Updates boto3.",
                                       "pr comment 3 --body @dependabot rebase --repo owner/repo"]
     assert " - [x] <!-- rebase-check -->If you want to rebase/retry this PR, check this box" in calls("gh")
-    assert calls("gum") == [("choose --header 1 to squash merge · 2 to rebase Merge all passing (1) "
-                             "Merge individually Request rebase (2) Open all Open individually Skip"),
+    assert calls("gum") == [("choose --header 1 to squash merge · 2 to rebase Merge all passing (1) and rebase (2) "
+                             "Merge all passing (1) Merge individually Request rebase (2) "
+                             "Open all Open individually Skip"),
                             ("choose --header 1 to squash merge Merge all passing (1) "
                              "Merge individually Open all Open individually Skip")]
     assert merges(calls) == []
+
+
+def should_merge_all_passing_and_request_rebases_in_one_choice(run, repo, calls):
+    repo("repo")
+
+    result = run([pull_request(1, CHECKS["PASSED"]), pull_request(2, CHECKS["NONE"]),
+                  pull_request(3, CHECKS["PASSED"], "BEHIND"),
+                  pull_request(4, CHECKS["FAILED"], "DIRTY", "dependabot/npm_and_yarn/lodash-4.17.21", "")],
+                 gum_answers=["Merge all passing (1) and rebase (2)"])
+
+    assert result.returncode == 0, result.stderr
+    assert "Merged 1." in result.stdout
+    assert "Requested 2 rebases." in result.stdout
+    assert merges(calls) == [merge_call(1)]
+    assert rebase_requests(calls) == ["pr edit 3 --body Updates boto3.",
+                                      "pr comment 4 --body @dependabot rebase --repo owner/repo"]
+    gh_calls = calls("gh")
+    assert gh_calls.index(merge_call(1)) < gh_calls.index("pr edit 3 --body Updates boto3.")
+    assert len(calls("gum")) == 1
+
+
+def should_not_offer_merge_passing_and_rebase_when_no_update_is_passing(run, repo, calls):
+    repo("repo")
+
+    result = run([pull_request(1, CHECKS["NONE"]), pull_request(2, CHECKS["PASSED"], "BEHIND")],
+                 gum_answers=["Skip"])
+
+    assert result.returncode == 0, result.stderr
+    assert calls("gum") == [("choose --header 1 to squash merge · 1 to rebase Merge all not failing (1) "
+                             "Merge individually Request rebase (1) Open all Open individually Skip")]
+
+
+def should_still_request_rebases_and_exit_nonzero_when_a_merge_fails(run, repo, calls):
+    repo("repo")
+
+    result = run([pull_request(1, CHECKS["PASSED"]), pull_request(2, CHECKS["PASSED"], "BEHIND")],
+                 gum_answers=["Merge all passing (1) and rebase (1)"], gh_merge_exit=1)
+
+    assert result.returncode == 1
+    assert "repo #1 renovate/dependency-1: merge refused" in result.stderr
+    assert rebase_requests(calls) == ["pr edit 2 --body Updates boto3."]
 
 
 def should_stop_after_the_rebase_request_when_nothing_is_left_to_merge(run, repo, calls):
