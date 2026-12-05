@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Final
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import open_models
+
+DEFAULT_TIMEOUT_SECONDS: Final = 180
+DEFAULT_TEMPERATURE: Final = 0.2
+
+
+def _complete_field(field: str, config_path: Path) -> int:
+    if field == "models":
+        for model in open_models.load_open_models(config_path):
+            print(model.spec)
+    return 0
+
+
+def _read_stdin_if_piped() -> str:
+    if sys.stdin.isatty():
+        return ""
+    return sys.stdin.read().strip()
+
+
+def _format_file_context(paths: list[Path]) -> list[str]:
+    blocks: list[str] = []
+    for path in paths:
+        try:
+            content = path.read_text(errors="replace")
+        except OSError as exc:
+            print(f"Error: Could not read {path}: {exc}", file=sys.stderr)
+            sys.exit(1)
+        blocks.append(f"### {path}\n```\n{content}\n```")
+    return blocks
+
+
+def build_user_message(prompt: str, files: list[Path], stdin_text: str) -> str:
+    sections: list[str] = []
+    if prompt.strip():
+        sections.append(prompt.strip())
+    sections.extend(_format_file_context(files))
+    if stdin_text:
+        sections.append(f"### stdin\n```\n{stdin_text}\n```")
+    return "\n\n".join(sections)
+
+
+def build_messages(system_prompt: str | None, user_message: str) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_message})
+    return messages
+
+
+def extract_reply(payload: dict) -> str:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("Response contained no choices")
+    message = choices[0].get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+        raise ValueError("Response choice contained no message content")
+    return message["content"]
+
+
+def send_chat_completion(
+    choice: open_models.OpenModel,
+    messages: list[dict[str, str]],
+    token: str | None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> str:
+    base_url = open_models.host_reachable_url(choice.openai_base_url)
+    url = f"{base_url}/chat/completions"
+    body = json.dumps({
+        "model": choice.model_id,
+        "messages": messages,
+        "temperature": temperature,
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        print(f"Error: {url} returned HTTP {exc.code}: {detail}", file=sys.stderr)
+        sys.exit(1)
+    except (URLError, TimeoutError, OSError) as exc:
+        print(f"Error: Could not reach {url}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except ValueError as exc:
+        print(f"Error: Invalid JSON from {url}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        return extract_reply(payload)
+    except ValueError as exc:
+        print(f"Error: Unexpected response from {url}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _list_models(config_path: Path) -> int:
+    models = open_models.load_open_models(config_path)
+    if not models:
+        print("No open models found in opencode.json", file=sys.stderr)
+        return 1
+    for model in models:
+        print(f"{model.spec}\t{model.display_name} ({model.provider_name})")
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ask-local",
+        description="Send a single-shot prompt to an open model configured in opencode.json.",
+    )
+    parser.add_argument("-m", "--model", default="", metavar="MODEL", help="model query (e.g. Qwen4, gemma4, kimi)")
+    parser.add_argument("-s", "--system", default=None, metavar="TEXT", help="optional system prompt")
+    parser.add_argument("-f", "--file", dest="files", action="append", type=Path, default=[], metavar="FILE", help="file to include as context (repeatable)")
+    parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE, metavar="FLOAT", help="sampling temperature")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, metavar="SECONDS", help="request timeout in seconds")
+    parser.add_argument("--list", action="store_true", help="list available open models and exit")
+    parser.add_argument("prompt", nargs="*", help="prompt text (can also be piped on stdin)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = sys.argv[1:] if argv is None else argv
+    config_path = open_models.default_config_path()
+    if raw_args[:1] == ["--complete"]:
+        return _complete_field(raw_args[1] if len(raw_args) > 1 else "", config_path)
+
+    parser = _build_parser()
+    args = parser.parse_args(raw_args)
+    if args.list:
+        return _list_models(config_path)
+
+    user_message = build_user_message(" ".join(args.prompt), args.files, _read_stdin_if_piped())
+    if not user_message:
+        parser.error("provide a prompt, --file, or stdin input")
+
+    choice = open_models.select_open_model(open_models.load_open_models(config_path), args.model)
+    token = None
+    if choice.api_key_env is not None:
+        token, _ = open_models.resolve_open_model_token(choice, dict(os.environ))
+    messages = build_messages(args.system, user_message)
+    reply = send_chat_completion(choice, messages, token, timeout=args.timeout, temperature=args.temperature)
+    print(reply)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

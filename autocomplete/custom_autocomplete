@@ -87,10 +87,29 @@ _cl()
   fi
   case "${prev}" in
     -f|--file|-p|--path) return 0 ;;
+    -l|--local) _reply_matching < <(ask-local --complete models 2>/dev/null); return 0 ;;
     --autocompact) _reply_matching <<< "auto"; return 0 ;;
   esac
   if [[ "${cur}" == -* ]]; then
     COMPREPLY=($(compgen -W "${_CL_OPTS_CACHE}" -- "${cur}"))
+  fi
+}
+_ask_local()
+{
+  local cur prev
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  if [[ -z "${_ASK_LOCAL_OPTS_CACHE}" ]]; then
+    _ASK_LOCAL_OPTS_CACHE=$(ask-local --help 2>/dev/null | grep -oE -- '(^|[[:space:],])-{1,2}[a-zA-Z][a-zA-Z0-9-]*' | tr -d ' ,' | sort -u | tr '\n' ' ')
+  fi
+  case "${prev}" in
+    -f|--file) return 0 ;;
+    -m|--model) _reply_matching < <(ask-local --complete models 2>/dev/null); return 0 ;;
+    -s|--system|--temperature|--timeout) return 0 ;;
+  esac
+  if [[ "${cur}" == -* ]]; then
+    COMPREPLY=($(compgen -W "${_ASK_LOCAL_OPTS_CACHE}" -- "${cur}"))
   fi
 }
 _ags()
@@ -821,6 +840,7 @@ complete -o nospace -F _kubeconf kubeconf kc
 complete -o nospace -F _bundleid bundleid
 complete -o nospace -F _ef ef
 complete -o nospace -F _repo g repo
+complete -o default -F _ask_local ask-local
 complete -o default -F _cl cl
 complete -o default -F _captions captions
 complete -o default -F _ags ags

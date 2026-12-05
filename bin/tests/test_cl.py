@@ -3174,3 +3174,25 @@ class TestOpenModelClaude:
         assert "claude" in compose_cmd
         assert "--model" in compose_cmd
         assert compose_cmd[compose_cmd.index("--model") + 1] == "unsloth/Qwen4-35B"
+
+    def test_should_preserve_cwd_in_run_in_place_under_print_mode(self, cl, tmp_path, monkeypatch):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        worktree = tmp_path / "worktree"
+        worktree.mkdir()
+        monkeypatch.chdir(worktree)
+        monkeypatch.setattr(cl, "CONTAINER_WORKSPACE", workspace)
+        monkeypatch.setattr(cl.shutil, "which", lambda _name: "/usr/bin/claude")
+        seen_cwd = []
+
+        def fake_tracked(_cmd, _record, env=None):
+            seen_cwd.append(Path.cwd())
+            return 0
+
+        monkeypatch.setattr(cl, "_run_tracked", fake_tracked)
+        monkeypatch.setattr(cl, "note_when_nothing_to_resume", lambda *_: None)
+
+        with pytest.raises(SystemExit, match="0"):
+            cl.run_in_place("claude", [], ["--print", "hello"])
+
+        assert seen_cwd == [worktree]

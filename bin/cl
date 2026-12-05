@@ -16,7 +16,6 @@ import sys
 import threading
 import importlib.util
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -27,6 +26,7 @@ from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 import envify
+import open_models
 import session_move
 import session_registry
 
@@ -1326,7 +1326,7 @@ def run_in_place(
             file=sys.stderr,
         )
         sys.exit(1)
-    if CONTAINER_WORKSPACE.is_dir():
+    if CONTAINER_WORKSPACE.is_dir() and not _is_print_mode(entrypoint_args):
         os.chdir(CONTAINER_WORKSPACE)
     command = [entrypoint, *plugin_args, *entrypoint_args]
     if entrypoint in TRACKED_ENTRYPOINTS:
@@ -1338,151 +1338,25 @@ def run_in_place(
     os.execvp(entrypoint, command)
 
 
-@dataclass(frozen=True)
-class OpenModel:
-    provider: str
-    provider_name: str
-    model_id: str
-    display_name: str
-    base_url: str
-    api_key_env: str | None = None
-    context_limit: int | None = None
-
-    @property
-    def spec(self) -> str:
-        return f"{self.provider}/{self.model_id}"
+OpenModel = open_models.OpenModel
+load_open_models = open_models.load_open_models
 
 
-def _anthropic_base_url(base_url: str) -> str:
-    cleaned = base_url.rstrip("/")
-    return cleaned[:-3] if cleaned.endswith("/v1") else cleaned
-
-
-def _extract_env_ref(api_key: object) -> str | None:
-    if not isinstance(api_key, str):
-        return None
-    match = ENV_REF_PATTERN.fullmatch(api_key)
-    return match.group(1) if match else None
-
-
-def _context_limit(meta: object) -> int | None:
-    if not isinstance(meta, dict):
-        return None
-    limit = meta.get("limit")
-    if not isinstance(limit, dict):
-        return None
-    context = limit.get("context")
-    return context if isinstance(context, int) and context > 0 else None
-
-
-def _provider_models(provider_key: str, provider: object) -> list[OpenModel]:
-    if not isinstance(provider, dict):
-        return []
-    options = provider.get("options")
-    models = provider.get("models")
-    if not isinstance(options, dict) or not isinstance(models, dict):
-        return []
-    base_url = options.get("baseURL")
-    if not isinstance(base_url, str) or not base_url.strip():
-        return []
-    anthropic_url = _anthropic_base_url(base_url)
-    api_key_env = _extract_env_ref(options.get("apiKey"))
-    provider_name = provider.get("name") if isinstance(provider.get("name"), str) else provider_key
-    result: list[OpenModel] = []
-    for model_id, meta in models.items():
-        if not isinstance(model_id, str):
-            continue
-        display_name = meta.get("name") if isinstance(meta, dict) and isinstance(meta.get("name"), str) else model_id
-        result.append(OpenModel(
-            provider=provider_key,
-            provider_name=provider_name,
-            model_id=model_id,
-            display_name=display_name,
-            base_url=anthropic_url,
-            api_key_env=api_key_env,
-            context_limit=_context_limit(meta),
-        ))
-    return result
-
-
-def load_open_models(config_path: Path) -> list[OpenModel]:
-    try:
-        data = json.loads(config_path.read_text())
-    except (OSError, ValueError):
-        return []
-    providers = data.get("provider")
-    if not isinstance(providers, dict):
-        return []
-    models: list[OpenModel] = []
-    for provider_key, provider in providers.items():
-        models.extend(_provider_models(provider_key, provider))
-    return models
-
-
-def _match_open_models(models: list[OpenModel], query: str) -> list[OpenModel]:
-    needle = query.strip().lower()
-    exact = [m for m in models if needle in (m.spec.lower(), m.model_id.lower())]
-    if exact:
-        return exact
-    return [
-        m for m in models
-        if needle in f"{m.spec} {m.display_name} {m.provider_name}".lower()
-    ]
+def _is_print_mode(entrypoint_args: list[str]) -> bool:
+    return any(arg in ("--print", "-p") for arg in entrypoint_args)
 
 
 def _pick_open_model_fzf(models: list[OpenModel], query: str) -> OpenModel:
-    if shutil.which("fzf") is None:
-        print("Error: fzf is required for interactive model selection; pass a model query to -l", file=sys.stderr)
-        sys.exit(1)
-    by_spec = {m.spec: m for m in models}
-    rows = "\n".join(f"{m.spec}\t{m.display_name} ({m.provider_name})" for m in models)
-    cmd = ["fzf", "--prompt=Open model> ", "--height=40%", "--reverse", "--delimiter=\t", "--with-nth=1,2"]
-    if query:
-        cmd.extend(["--query", query])
-    result = run(cmd, input=rows, stdout=PIPE, text=True)
-    if result.returncode != 0 or not result.stdout.strip():
-        sys.exit(1)
-    selected_spec = result.stdout.strip().split("\t", 1)[0]
-    return by_spec[selected_spec]
+    return open_models.pick_open_model_fzf(models, query, run_fn=run, which_fn=shutil.which)
 
 
 def select_open_model(models: list[OpenModel], query: str) -> OpenModel:
-    if not models:
-        print("Error: No open models found in opencode.json", file=sys.stderr)
-        sys.exit(1)
-    if not query:
-        return _pick_open_model_fzf(models, "")
-    matches = _match_open_models(models, query)
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        available = ", ".join(m.spec for m in models)
-        print(f"Error: No open model matched '{query}'. Available: {available}", file=sys.stderr)
-        sys.exit(1)
-    return _pick_open_model_fzf(matches, query)
-
-
-def _resolve_open_model_token(choice: OpenModel, source_env: dict[str, str]) -> tuple[str, dict[str, str]]:
-    if choice.api_key_env is None:
-        return choice.provider, source_env
-    existing = source_env.get(choice.api_key_env)
-    if existing:
-        return existing, source_env
-    try:
-        loaded = envify.values_via_shell((choice.api_key_env,), source_env)
-    except envify.EnvifyError as exc:
-        print(f"Error: Could not load {choice.api_key_env} via envify: {exc}", file=sys.stderr)
-        sys.exit(1)
-    token = loaded.get(choice.api_key_env, "")
-    if not token:
-        print(f"Error: {choice.api_key_env} is empty or could not be loaded", file=sys.stderr)
-        sys.exit(1)
-    return token, {**source_env, **loaded}
+    return open_models.select_open_model(models, query, picker_fn=_pick_open_model_fzf)
 
 
 def build_open_model_env(choice: OpenModel, base_env: dict[str, str] | None) -> tuple[list[str], dict[str, str]]:
     source_env = dict(base_env) if base_env is not None else dict(os.environ)
-    token, merged = _resolve_open_model_token(choice, source_env)
+    token, merged = open_models.resolve_open_model_token(choice, source_env, envify_mod=envify)
     overrides = {
         "ANTHROPIC_BASE_URL": choice.base_url,
         "ANTHROPIC_AUTH_TOKEN": token,
@@ -1499,8 +1373,7 @@ def build_open_model_env(choice: OpenModel, base_env: dict[str, str] | None) -> 
 
 
 def _open_model_config_path() -> Path:
-    repo_config = OPENCODE_ROOT / OPENCODE_CONFIG
-    return repo_config if repo_config.is_file() else CONTAINER_OPENCODE_CONFIG
+    return open_models.default_config_path(OPENCODE_ROOT, CONTAINER_OPENCODE_CONFIG)
 
 
 def _local_provider_endpoint(provider: object) -> tuple[str, int, str] | None:
