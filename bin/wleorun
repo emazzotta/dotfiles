@@ -2,6 +2,12 @@
 
 set -e
 
+run=leorun
+if [ "${1:-}" = --run ]; then
+    run="${2:?--run needs leorun, lmtrun or capxrun}"
+    shift 2
+fi
+
 target=""
 ps_args=""
 while [ $# -gt 0 ]; do
@@ -25,13 +31,14 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-branch=$(leorun --print-branch ${target:+"$target"})
+branch=$("$run" --print-branch ${target:+"$target"})
 ps_args="$ps_args '$branch'"
 
 echo "🔄 Ensuring VM is running..."
 vmup 2>/dev/null || echo "   ✓ VM already up"
 
 echo ""
-echo "🚀 Launching Leonardo ($branch) on Windows VM..."
-ssh wlocal "pwsh -Command \"\\\\Mac\\Home\\Projects\\private\\dotfiles\\bin\\leorun.ps1$ps_args\""
-echo "✅ Leonardo launch complete"
+echo "🚀 Launching $run ($branch) on Windows VM..."
+# shellcheck disable=SC2029  # the script path and arguments are meant to expand here
+ssh wlocal "pwsh -Command \"\\\\Mac\\Home\\Projects\\private\\dotfiles\\bin\\$run.ps1$ps_args\""
+echo "✅ $run launch complete"

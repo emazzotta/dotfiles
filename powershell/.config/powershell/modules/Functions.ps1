@@ -18,3 +18,11 @@ function Exit-Session {
 function leorun {
     & \\Mac\Home\Projects\private\dotfiles\bin\leorun.ps1 @args
 }
+
+function lmtrun {
+    & \\Mac\Home\Projects\private\dotfiles\bin\lmtrun.ps1 @args
+}
+
+function capxrun {
+    & \\Mac\Home\Projects\private\dotfiles\bin\capxrun.ps1 @args
+}

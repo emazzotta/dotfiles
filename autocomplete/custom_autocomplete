@@ -673,8 +673,9 @@ _reply_matching()
 _wleorun()
 {
   COMPREPLY=()
-  _complete_help leorun && return 0
-  _reply_matching < <(leorun --complete "${COMP_WORDS[@]:1:$((COMP_CWORD - 1))}" 2>/dev/null)
+  local run="${COMP_WORDS[0]#w}"
+  _complete_help "${run}" && return 0
+  _reply_matching < <("${run}" --complete "${COMP_WORDS[@]:1:$((COMP_CWORD - 1))}" 2>/dev/null)
 }
 _gretag()
 {
@@ -887,4 +888,4 @@ complete -o filenames -F _process_names killprocess
 complete -c tldr
 complete -o filenames -F _tma tma
 complete -o default -F _tts tts
-complete -F _wleorun wleorun
+complete -F _wleorun wcapxrun wleorun wlmtrun

@@ -167,6 +167,13 @@ class TestCompleteHelp:
 
         assert candidates == ["after--f"]
 
+    def should_offer_the_branches_of_the_wrapped_lmtrun_to_wlmtrun(self, complete, mock):
+        mock("lmtrun", '[ "$1" = --complete ] && shift && echo "lmt-after-$*"')
+
+        candidates = complete("_wleorun", "wlmtrun", "-q", "")
+
+        assert candidates == ["lmt-after--q"]
+
 
 class TestScriptLists:
     def should_relay_the_words_typed_so_far_to_the_script(self, complete, mock):

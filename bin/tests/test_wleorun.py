@@ -1,6 +1,6 @@
 import pytest
 
-LEORUN_PS1 = r"\\Mac\Home\Projects\private\dotfiles\bin\leorun.ps1"
+DOTFILES_BIN = r"\\Mac\Home\Projects\private\dotfiles\bin"
 
 
 @pytest.fixture
@@ -17,17 +17,17 @@ def recorded(calls):
 
 @pytest.fixture
 def wleorun(run_cli, calls):
-    def _wleorun(*args, branch="LEO-1-focus"):
+    def _wleorun(*args, branch="LEO-1-focus", script="wleorun", run="leorun"):
         answer = f"echo {branch}" if branch else 'echo "Error: no branch" >&2; exit 1'
-        mocks = {"leorun": f'echo "leorun $*" >> "{calls}"\n{answer}',
+        mocks = {run: f'echo "{run} $*" >> "{calls}"\n{answer}',
                  "vmup": f'echo vmup >> "{calls}"',
                  "ssh": f'printf "ssh %s\\n" "$*" >> "{calls}"'}
-        return run_cli("wleorun", list(args), mock_bins=mocks)
+        return run_cli(script, list(args), mock_bins=mocks)
     return _wleorun
 
 
-def ssh_running(ps_args):
-    return f'ssh wlocal pwsh -Command "{LEORUN_PS1}{ps_args}"'
+def ssh_running(ps_args, run="leorun"):
+    return f'ssh wlocal pwsh -Command "{DOTFILES_BIN}\\{run}.ps1{ps_args}"'
 
 
 class TestWleorun:
@@ -63,3 +63,12 @@ class TestWleorun:
 
         assert result.returncode == 1
         assert recorded() == []
+
+    @pytest.mark.parametrize("run", ["lmtrun", "capxrun"])
+    def should_run_the_ps1_of_the_wrapped_script_for_the_branch_it_resolves(
+            self, wleorun, recorded, run):
+        result = wleorun("-q", "focus", script=f"w{run}", run=run)
+
+        assert result.returncode == 0, result.stderr
+        assert recorded() == [f"{run} --print-branch focus", "vmup",
+                              ssh_running(" -q 'LEO-1-focus'", run=run)]
