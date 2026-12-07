@@ -9,6 +9,8 @@ readonly PRODUCTS_DIR="capitalisator/releng/ag.leonardo.capitalisator.product/ta
 # The data areas of the IntelliJ launch. -data and -user override the
 # ~/.capitalisator4 areas that the product's config.ini sets.
 readonly DEV_HOME="$HOME/.capitalisator4-dev"
+readonly NATIVES_DIR="$DEV_HOME/natives"
+readonly PRODUCT_POM="capitalisator/releng/ag.leonardo.capitalisator.product/pom.xml"
 
 LR_NAME="Capitalisator"
 LR_DIR="$LEONARDO_PROJECTS/capitalisatorx"
@@ -23,7 +25,8 @@ Build the Capitalisator product with Maven and run it, from the worktree
 holding BRANCH or the one named WORKTREE in $LR_WORKTREE_DIR. A branch without
 a worktree gets one from git wt add, fetched from origin first when it is not
 known here yet. Without either, runs the Capitalisator checkout you are in,
-else the main checkout. Uses the data areas in $DEV_HOME.
+else the main checkout. Uses the data areas in $DEV_HOME and fetches the
+HASP libraries into $NATIVES_DIR when they are missing.
 
 OPTIONS:
     -f, --fast              Fast mode (run the last build, skip Maven)
@@ -61,12 +64,38 @@ product_install_dir() {
     printf '%s\n' "${bundles_info%/configuration/*}"
 }
 
-require_natives() {
-    if [ ! -d "$DEV_HOME/natives" ]; then
-        echo "Error: no HASP libraries in $DEV_HOME/natives - copy the three *.dylib" >&2
-        echo "from capitalisator4.app/Contents/MacOS there (README, Einmalig)" >&2
+# The SafeNet dylibs that the build-mac-installer profile copies into the app,
+# as group:artifact:version:type.
+hasp_dylibs() {
+    awk -F'[<>]' '
+        /<artifactItem>/ { group = artifact = version = type = "" }
+        $2 == "groupId" { group = $3 }
+        $2 == "artifactId" { artifact = $3 }
+        $2 == "version" { version = $3 }
+        $2 == "type" { type = $3 }
+        /<\/artifactItem>/ && group == "SafeNet" && type == "dylib" {
+            print group ":" artifact ":" version ":" type
+        }' "$PRODUCT_POM"
+}
+
+# -N keeps Maven on the plain root pom: the Tycho modules would resolve the
+# whole target platform first.
+fetch_hasp_dylibs() {
+    local coordinates coordinate artifact
+    coordinates=$(hasp_dylibs)
+    if [ -z "$coordinates" ]; then
+        echo "Error: no SafeNet dylibs listed in $PRODUCT_POM" >&2
         exit 1
     fi
+    while IFS= read -r coordinate; do
+        artifact="${coordinate#*:}"
+        artifact="${artifact%%:*}"
+        if [ ! -f "$NATIVES_DIR/$artifact.dylib" ]; then
+            echo "Fetching $artifact.dylib into $NATIVES_DIR"
+            lr_run_mvn -q -N dependency:copy -Dartifact="$coordinate" \
+                -DoutputDirectory="$NATIVES_DIR" -Dmdep.stripVersion=true || exit 1
+        fi
+    done <<< "$coordinates"
 }
 
 run_capx() {
@@ -79,16 +108,16 @@ run_capx() {
         break
     done
     java -Xss2m -Xms1024m -Xmx1024m -XX:+UseStringDeduplication -XstartOnFirstThread \
-        -Declipse.e4.inject.javax.disabled=true -Djava.library.path="$DEV_HOME/natives" \
+        -Declipse.e4.inject.javax.disabled=true -Djava.library.path="$NATIVES_DIR" \
         -jar "$launcher" -install "$install" -configuration "$install/configuration" \
         -data "$DEV_HOME/workspace" -user "$DEV_HOME/settings" \
         -nl de_CH -consoleLog -clearPersistedState
 }
 
 lr_parse_args "$@"
-require_natives
 lr_enter_checkout
 JAVA_ARCH=$(java_arch)
+fetch_hasp_dylibs
 
 case "$LR_MODE" in
     fast)

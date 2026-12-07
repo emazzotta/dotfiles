@@ -14,6 +14,8 @@ CAPX_BUILD = ("-f capitalisator/pom.xml -Pbuild-installer -DskipTests"
 PRODUCT = ("capitalisator/releng/ag.leonardo.capitalisator.product/target/products/capitalisator"
            "/macosx/cocoa/aarch64/capitalisator4.app/Contents/Eclipse")
 LAUNCHER = "plugins/org.eclipse.equinox.launcher_1.7.100.jar"
+PRODUCT_POM = "capitalisator/releng/ag.leonardo.capitalisator.product/pom.xml"
+HASP_DYLIBS = {"libHASPJava": "10.0.162939", "hasp_darwin_114211": "10.0.173177"}
 
 
 def real(path):
@@ -127,13 +129,31 @@ class TestCapxrun:
                      f" {PRODUCT}/configuration/org.eclipse.equinox.simpleconfigurator/bundles.info")
 
     @pytest.fixture
-    def capx(self, clone):
-        return clone("capitalisatorx", CAPX_POM)
+    def capx(self, clone, git):
+        checkout = clone("capitalisatorx", CAPX_POM)
+        items = "".join(f"""
+            <artifactItem>
+                <groupId>{group}</groupId>
+                <artifactId>{artifact}</artifactId>
+                <version>{version}</version>
+                <type>{kind}</type>
+            </artifactItem>"""
+            for group, artifact, version, kind in [
+                ("eclipse.adoptium", "jre-mac64", "25.0.5", "zip"),
+                *(("SafeNet", name, version, "dylib") for name, version in HASP_DYLIBS.items()),
+                ("SafeNet", "HASPJava_x64", "10.0.1", "dll")])
+        (checkout / PRODUCT_POM).parent.mkdir(parents=True)
+        (checkout / PRODUCT_POM).write_text(f"<project><artifactItems>{items}</artifactItems></project>")
+        git(checkout, "add", PRODUCT_POM)
+        git(checkout, "commit", "-m", "Add product")
+        return checkout
 
     @pytest.fixture
     def natives(self, home):
         natives = home / ".capitalisator4-dev" / "natives"
         natives.mkdir(parents=True)
+        for name in HASP_DYLIBS:
+            (natives / f"{name}.dylib").write_text("dylib")
         return natives
 
     @pytest.mark.parametrize("flags, clean", [([], "clean "), (["--quick"], "")])
@@ -155,15 +175,17 @@ class TestCapxrun:
             "-data", f"{dev}/workspace", "-user", f"{dev}/settings",
             "-nl", "de_CH", "-consoleLog", "-clearPersistedState"]
 
-    def should_refuse_to_run_without_the_hasp_libraries(self, run, calls, git, capx):
-        git(capx, "branch", "feature")
+    def should_fetch_the_missing_hasp_dylibs_the_product_pom_lists(self, run, calls, home, capx):
+        natives = home / ".capitalisator4-dev" / "natives"
+        natives.mkdir(parents=True)
+        (natives / "libHASPJava.dylib").write_text("dylib")
 
-        result = run("capxrun", "feature")
+        result = run("capxrun", "--fast")
 
         assert result.returncode == 1
-        assert "natives" in result.stderr
-        assert calls() == []
-        assert not (capx / WORKTREES).exists()
+        assert calls() == [("mvn", real(capx),
+                            "-q -N dependency:copy -Dartifact=SafeNet:hasp_darwin_114211:10.0.173177:dylib"
+                            f" -DoutputDirectory={natives} -Dmdep.stripVersion=true")]
 
     def should_refuse_fast_mode_before_a_first_build(self, run, calls, capx, natives):
         result = run("capxrun", "--fast")
