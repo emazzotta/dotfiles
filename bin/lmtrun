@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+
+# shellcheck source=leorunlib.sh
+source "${BASH_SOURCE[0]%/*}/leorunlib.sh"
+
+readonly MAIN_CLASS="ag.leonardo.license.admin.tool.LicenseAdminTool"
+readonly CLASSPATH_FILE="target/lmtrun-classpath.txt"
+readonly NATIVES_DIR="target/natives.mac"
+# LicenseAdminTool reads log4j2.xml from its working directory.
+readonly LOG_CONFIG_DIR="src/main/resources"
+
+LR_NAME="LMT"
+LR_DIR="$LEONARDO_PROJECTS/license-admin-tool"
+LR_MARKER="src/main/java/ag/leonardo/license/admin/tool/LicenseAdminTool.java"
+LR_JAVA="25"
+
+show_help() {
+    cat <<EOF
+Usage: lmtrun [OPTIONS] [BRANCH|WORKTREE]
+
+Run the License Management Tool (LMT), from the worktree holding BRANCH or
+the one named WORKTREE in $LR_WORKTREE_DIR. A branch without a worktree gets
+one from git wt add, fetched from origin first when it is not known here yet.
+Without either, runs the LMT checkout you are in, else the main checkout.
+
+OPTIONS:
+    -f, --fast              Fast mode (run the last build, skip Maven)
+    -q, --quick             Quick mode (skip clean, compile + run)
+    -h, --help              Show this help message
+
+EXAMPLES:
+    lmtrun                  Run in normal mode (clean + compile + run)
+    lmtrun -f               Run the last build again
+    lmtrun -q feature       Compile and run the worktree holding feature
+
+EOF
+}
+
+build_lmt() {
+    lr_run_mvn -DskipTests "$@" compile dependency:build-classpath \
+        -Dmdep.includeScope=runtime -Dmdep.outputFile="$CLASSPATH_FILE"
+}
+
+run_lmt() {
+    if [ ! -f "$CLASSPATH_FILE" ]; then
+        echo "Error: no build in $LR_RUN_DIR - run lmtrun without -f first" >&2
+        exit 1
+    fi
+    local classpath
+    classpath="$LR_RUN_DIR/target/classes:$(cat "$CLASSPATH_FILE")"
+    (cd "$LOG_CONFIG_DIR" &&
+        java -Djava.library.path="$LR_RUN_DIR/$NATIVES_DIR" \
+            -cp "$classpath" "$MAIN_CLASS")
+}
+
+lr_parse_args "$@"
+lr_enter_checkout
+
+case "$LR_MODE" in
+    fast)
+        echo "[$LR_MODE] run only"
+        run_lmt
+        ;;
+    quick)
+        echo "[$LR_MODE] compile + run"
+        build_lmt && run_lmt
+        ;;
+    *)
+        echo "[normal] clean compile + run"
+        build_lmt clean && run_lmt
+        ;;
+esac

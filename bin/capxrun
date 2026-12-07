@@ -1,0 +1,106 @@
+#!/bin/bash
+set -euo pipefail
+
+# shellcheck source=leorunlib.sh
+source "${BASH_SOURCE[0]%/*}/leorunlib.sh"
+
+readonly POM="capitalisator/pom.xml"
+readonly PRODUCTS_DIR="capitalisator/releng/ag.leonardo.capitalisator.product/target/products/capitalisator/macosx"
+# The data areas of the IntelliJ launch. -data and -user override the
+# ~/.capitalisator4 areas that the product's config.ini sets.
+readonly DEV_HOME="$HOME/.capitalisator4-dev"
+
+LR_NAME="Capitalisator"
+LR_DIR="$LEONARDO_PROJECTS/capitalisatorx"
+LR_MARKER="$POM"
+LR_JAVA="25"
+
+show_help() {
+    cat <<EOF
+Usage: capxrun [OPTIONS] [BRANCH|WORKTREE]
+
+Build the Capitalisator product with Maven and run it, from the worktree
+holding BRANCH or the one named WORKTREE in $LR_WORKTREE_DIR. A branch without
+a worktree gets one from git wt add, fetched from origin first when it is not
+known here yet. Without either, runs the Capitalisator checkout you are in,
+else the main checkout. Uses the data areas in $DEV_HOME.
+
+OPTIONS:
+    -f, --fast              Fast mode (run the last build, skip Maven)
+    -q, --quick             Quick mode (skip clean, build + run)
+    -h, --help              Show this help message
+
+EXAMPLES:
+    capxrun                 Run in normal mode (clean + build + run)
+    capxrun -f              Run the last build again
+    capxrun -q feature      Build and run the worktree holding feature
+
+EOF
+}
+
+# An x86_64 JVM cannot load the aarch64 SWT, so the JVM decides, not the machine.
+java_arch() {
+    java -XshowSettings:properties -version 2>&1 | awk '$1 == "os.arch" { print $3 }'
+}
+
+build_capx() {
+    local apple_silicon=false
+    if [ "$JAVA_ARCH" = aarch64 ]; then
+        apple_silicon=true
+    fi
+    lr_run_mvn -f "$POM" -Pbuild-installer -DskipTests \
+        -Dmac.apple-silicon.build.enabled="$apple_silicon" "$@" verify
+}
+
+# The folder of the product built for JAVA_ARCH that holds configuration/ and plugins/.
+product_install_dir() {
+    local bundles_info
+    bundles_info=$(find "$LR_RUN_DIR/$PRODUCTS_DIR/cocoa/$JAVA_ARCH" -path '*/configuration/org.eclipse.equinox.simpleconfigurator/bundles.info' \
+        2>/dev/null | head -n 1)
+    [ -n "$bundles_info" ] || return 1
+    printf '%s\n' "${bundles_info%/configuration/*}"
+}
+
+require_natives() {
+    if [ ! -d "$DEV_HOME/natives" ]; then
+        echo "Error: no HASP libraries in $DEV_HOME/natives - copy the three *.dylib" >&2
+        echo "from capitalisator4.app/Contents/MacOS there (README, Einmalig)" >&2
+        exit 1
+    fi
+}
+
+run_capx() {
+    local install launcher
+    if ! install=$(product_install_dir); then
+        echo "Error: no built product in $LR_RUN_DIR/$PRODUCTS_DIR - run capxrun without -f first" >&2
+        exit 1
+    fi
+    for launcher in "$install"/plugins/org.eclipse.equinox.launcher_*.jar; do
+        break
+    done
+    java -Xss2m -Xms1024m -Xmx1024m -XX:+UseStringDeduplication -XstartOnFirstThread \
+        -Declipse.e4.inject.javax.disabled=true -Djava.library.path="$DEV_HOME/natives" \
+        -jar "$launcher" -install "$install" -configuration "$install/configuration" \
+        -data "$DEV_HOME/workspace" -user "$DEV_HOME/settings" \
+        -nl de_CH -consoleLog -clearPersistedState
+}
+
+lr_parse_args "$@"
+require_natives
+lr_enter_checkout
+JAVA_ARCH=$(java_arch)
+
+case "$LR_MODE" in
+    fast)
+        echo "[$LR_MODE] run only"
+        run_capx
+        ;;
+    quick)
+        echo "[$LR_MODE] build + run"
+        build_capx && run_capx
+        ;;
+    *)
+        echo "[normal] clean build + run"
+        build_capx clean && run_capx
+        ;;
+esac
