@@ -62,6 +62,14 @@ function Invoke-Logged {
     }
 }
 
+# For a script-level trap: the scheduled task's console closes on an error,
+# so only the log keeps it.
+function Write-Failure {
+    param($ErrorRecord)
+    $message = "Error: $ErrorRecord ($($ErrorRecord.InvocationInfo.PositionMessage))"
+    if ($script:LogFile) { Write-Log $message } else { Write-Host $message -ForegroundColor Red }
+}
+
 function Test-SshSession {
     return [bool]($env:SSH_CONNECTION -or $env:SSH_CLIENT)
 }
@@ -107,7 +115,7 @@ function Enter-Checkout {
         $leonardoOrigin = git -C (Join-Path $ProjectsDir "leonardo") remote get-url origin
         $url = $leonardoOrigin -replace '/leonardo(\.git)?$', "/$GitLabName.git"
         Write-Log "Cloning $url into $checkout"
-        git clone $url $checkout | Out-Host
+        git clone --recurse-submodules $url $checkout | Out-Host
         Exit-OnFailure "git clone $url"
     }
     if (-not $Branch) {

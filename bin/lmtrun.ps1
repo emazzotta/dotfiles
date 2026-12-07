@@ -1,6 +1,7 @@
 param()
 
 . "$PSScriptRoot\leorunlib.ps1"
+trap { Write-Failure $_; exit 1 }
 
 $MainClass = "ag.leonardo.license.admin.tool.LicenseAdminTool"
 $ClasspathFile = "target\lmtrun-classpath.txt"

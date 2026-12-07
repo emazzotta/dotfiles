@@ -1,6 +1,7 @@
 param()
 
 . "$PSScriptRoot\leorunlib.ps1"
+trap { Write-Failure $_; exit 1 }
 
 $Pom = "capitalisator/pom.xml"
 $ProductPom = "capitalisator\releng\ag.leonardo.capitalisator.product\pom.xml"
