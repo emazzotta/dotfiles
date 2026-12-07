@@ -1,20 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 
-# shellcheck source=javalib.sh
-source "${BASH_SOURCE[0]%/*}/javalib.sh"
+# shellcheck source=leorunlib.sh
+source "${BASH_SOURCE[0]%/*}/leorunlib.sh"
 
 # tej-32.0.0 references javax.swing.JApplet, removed in JDK 26 by JEP 504
 readonly JAVA_VERSION="25"
 readonly RUN_MODULE="leonardo-leonardo"
-readonly WORKTREE_DIR=".claude/worktrees"
 
 show_help() {
     cat <<EOF
 Usage: leorun [OPTIONS] [BRANCH|WORKTREE]
 
 Run Leonardo with Maven, from the worktree holding BRANCH or the one named
-WORKTREE in $WORKTREE_DIR. A branch without a worktree gets one from
+WORKTREE in $LR_WORKTREE_DIR. A branch without a worktree gets one from
 git wt add, fetched from origin first when it is not known here yet.
 Without either, runs the Leonardo checkout you are in, else the main checkout.
 
@@ -38,30 +37,11 @@ EXAMPLES:
 EOF
 }
 
-export LEONARDO_PROJECTS="$HOME/Projects/leo-productions"
-LEONARDO_DIR="$LEONARDO_PROJECTS/leonardo"
-COMMONS_SETTINGS="commons/configs/maven_settings.xml"
-
-is_git_crypted() {
-    local file="$1"
-    local header
-    header=$(head -c 10 "$file" | tr -d '\0')
-    [[ "$header" == GITCRYPT* ]]
-}
-
-resolve_settings_args() {
-    local project_dir="$1"
-    local settings_path="$project_dir/$COMMONS_SETTINGS"
-    if [ -f "$settings_path" ] && ! is_git_crypted "$settings_path"; then
-        MVN_SETTINGS_ARGS=(-s "$COMMONS_SETTINGS")
-    else
-        MVN_SETTINGS_ARGS=()
-    fi
-}
-
-run_mvn() {
-    mvn "$@" ${MVN_SETTINGS_ARGS[@]+"${MVN_SETTINGS_ARGS[@]}"}
-}
+LR_NAME="Leonardo"
+LR_DIR="$LEONARDO_PROJECTS/leonardo"
+LR_MARKER="$RUN_MODULE/pom.xml"
+LR_JAVA="$JAVA_VERSION"
+LR_ACCEPTS_INSTALL=true
 
 git_sync_branch() {
     local project_path="$1"
@@ -120,162 +100,19 @@ install_project() {
     git_sync_branch "$project_path" "$branch_name"
 
     echo "   Building with Maven..."
-    resolve_settings_args "$project_path"
-    echo "   Command: mvn clean install -DskipTests ${MVN_SETTINGS_ARGS[*]+${MVN_SETTINGS_ARGS[*]}}"
-    if ! run_mvn clean install -DskipTests; then
+    lr_resolve_settings_args "$project_path"
+    echo "   Command: mvn clean install -DskipTests ${LR_MVN_SETTINGS_ARGS[*]+${LR_MVN_SETTINGS_ARGS[*]}}"
+    if ! lr_run_mvn clean install -DskipTests; then
         echo "   Maven build failed for $project_name" >&2
         exit 1
     fi
     echo "   Build completed"
 }
 
-leonardo_git() {
-    git -C "$LEONARDO_DIR" "$@"
-}
+lr_parse_args "$@"
+lr_enter_checkout
 
-is_leonardo_checkout() {
-    [ -f "$1/$RUN_MODULE/pom.xml" ]
-}
-
-enclosing_checkout() {
-    local toplevel
-    toplevel=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-    is_leonardo_checkout "$toplevel" || return 1
-    printf '%s\n' "$toplevel"
-}
-
-worktree_named() {
-    local path="$LEONARDO_DIR/$WORKTREE_DIR/$1"
-    is_leonardo_checkout "$path" || return 1
-    printf '%s\n' "$path"
-}
-
-has_branch() {
-    leonardo_git show-ref --verify --quiet "refs/heads/$1" ||
-        leonardo_git show-ref --verify --quiet "refs/remotes/origin/$1"
-}
-
-fetch_branch() {
-    leonardo_git fetch origin "$1" >&2 && has_branch "$1"
-}
-
-find_checkout() {
-    if [ -z "$1" ]; then
-        enclosing_checkout || printf '%s\n' "$LEONARDO_DIR"
-        return 0
-    fi
-    leonardo_git wt path "$1" 2>/dev/null || worktree_named "$1"
-}
-
-require_branch() {
-    if ! has_branch "$1" && ! fetch_branch "$1"; then
-        echo "Error: no branch or worktree named $1, here or on origin" >&2
-        return 1
-    fi
-}
-
-resolve_checkout() {
-    find_checkout "$1" && return 0
-    require_branch "$1" && leonardo_git wt add "$1"
-}
-
-print_branch() {
-    local checkout
-    if ! checkout=$(find_checkout "$1"); then
-        require_branch "$1" && printf '%s\n' "$1"
-        return
-    fi
-    if ! git -C "$checkout" symbolic-ref -q --short HEAD; then
-        echo "Error: $checkout has no branch checked out" >&2
-        return 1
-    fi
-}
-
-worktree_names() {
-    local path
-    for path in "$LEONARDO_DIR/$WORKTREE_DIR"/*/; do
-        path="${path%/}"
-        if is_leonardo_checkout "$path"; then
-            printf '%s\n' "${path##*/}"
-        fi
-    done
-}
-
-complete_next_word() {
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            -i|--install) [ $# -gt 1 ] || return 0; shift ;;
-            -*) ;;
-            *) return 0 ;;
-        esac
-        shift
-    done
-    { leonardo_git wt --complete add; worktree_names; } 2>/dev/null | sort -u
-}
-
-INSTALL_PROJECTS=""
-MODE="normal"
-TARGET=""
-
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -h|--help)
-            show_help
-            exit 0
-            ;;
-        --complete)
-            shift
-            complete_next_word "$@" || true
-            exit 0
-            ;;
-        --print-branch)
-            print_branch "${2:-}"
-            exit
-            ;;
-        -f|--fast)
-            MODE="fast"
-            shift
-            ;;
-        -q|--quick)
-            MODE="quick"
-            shift
-            ;;
-        -i|--install)
-            INSTALL_PROJECTS="$2"
-            shift 2
-            ;;
-        -*)
-            echo "Unknown option: $1" >&2
-            show_help
-            exit 1
-            ;;
-        *)
-            if [ -n "$TARGET" ]; then
-                echo "Unexpected argument: $1 (already running $TARGET)" >&2
-                show_help
-                exit 1
-            fi
-            TARGET="$1"
-            shift
-            ;;
-    esac
-done
-
-if [ ! -f "$LEONARDO_DIR/pom.xml" ]; then
-    echo "Error: Leonardo project not found (missing pom.xml in $LEONARDO_DIR)" >&2
-    exit 1
-fi
-
-RUN_DIR=$(resolve_checkout "$TARGET") || exit 1
-cd "$RUN_DIR"
-echo "Running from: $RUN_DIR ($(git rev-parse --abbrev-ref HEAD))"
-
-if ! jh_use "$JAVA_VERSION"; then
-    echo "Error: Leonardo needs Java $JAVA_VERSION - install it with 'sdk install java'" >&2
-    exit 1
-fi
-
-if [ -n "$INSTALL_PROJECTS" ]; then
+if [ -n "$LR_INSTALL" ]; then
     echo ""
     echo "Processing install dependencies..."
 
@@ -286,35 +123,34 @@ if [ -n "$INSTALL_PROJECTS" ]; then
     fi
 
     BASE_GIT_URL=$(echo "$GIT_REMOTE_URL" | sed 's|/leonardo\(\.git\)\?$||')
-    PROJECTS_DIR=$(dirname "$LEONARDO_DIR")
+    PROJECTS_DIR=$(dirname "$LR_DIR")
 
-    IFS=',' read -ra PROJECTS <<< "$INSTALL_PROJECTS"
+    IFS=',' read -ra PROJECTS <<< "$LR_INSTALL"
     for project_spec in "${PROJECTS[@]}"; do
         install_project "$project_spec" "$PROJECTS_DIR" "$BASE_GIT_URL"
     done
 
-    cd "$RUN_DIR"
+    cd "$LR_RUN_DIR"
+    lr_resolve_settings_args "$LR_RUN_DIR"
     echo ""
     echo "All install dependencies processed"
 fi
 
-resolve_settings_args "$RUN_DIR"
-
 run_leonardo() {
-    run_mvn exec:exec -Prun-leonardo -DskipTests -pl "$RUN_MODULE"
+    lr_run_mvn exec:exec -Prun-leonardo -DskipTests -pl "$RUN_MODULE"
 }
 
-case "$MODE" in
+case "$LR_MODE" in
     fast)
-        echo "[$MODE] exec only"
+        echo "[$LR_MODE] exec only"
         run_leonardo
         ;;
     quick)
-        echo "[$MODE] compile + exec"
-        run_mvn -DskipTests compile && run_leonardo
+        echo "[$LR_MODE] compile + exec"
+        lr_run_mvn -DskipTests compile && run_leonardo
         ;;
     *)
         echo "[normal] clean install + exec"
-        run_mvn -DskipTests clean install && run_leonardo
+        lr_run_mvn -DskipTests clean install && run_leonardo
         ;;
 esac
