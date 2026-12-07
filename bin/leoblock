@@ -1,0 +1,104 @@
+#!/bin/bash
+set -uo pipefail
+
+# shellcheck source=shelllog.sh
+source "$(dirname "${BASH_SOURCE[0]}")/shelllog.sh"
+
+readonly BLOCKED_HOST="services.leonardo.ag"
+readonly HOSTS_FILE="${LEOBLOCK_HOSTS_FILE:-/etc/hosts}"
+readonly MARKER="# leoblock"
+
+tmp_file=""
+
+cleanup() {
+    [ -n "$tmp_file" ] && /bin/rm -f "$tmp_file"
+}
+trap cleanup EXIT
+
+show_usage() {
+    cat << EOF
+Usage: $(basename "$0") [OPTION]
+
+Block $BLOCKED_HOST through the hosts file (all ports, so 443 too).
+Without an option, block it.
+
+  -u, --unblock  Remove the block
+  -s, --status   Print whether it is blocked
+  -h, --help     Show this help
+EOF
+}
+
+as_root() {
+    if [ -w "$HOSTS_FILE" ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+is_blocked() {
+    grep -q -F "$MARKER" "$HOSTS_FILE"
+}
+
+write_hosts() {
+    tmp_file=$(mktemp) || return 1
+    cat > "$tmp_file"
+    as_root /bin/cp "$tmp_file" "$HOSTS_FILE"
+}
+
+flush_dns() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        sudo dscacheutil -flushcache
+        sudo killall -HUP mDNSResponder
+    fi
+}
+
+block() {
+    if is_blocked; then
+        info "$BLOCKED_HOST is already blocked"
+        return 0
+    fi
+    {
+        cat "$HOSTS_FILE"
+        printf '127.0.0.1 %s %s\n::1 %s %s\n' "$BLOCKED_HOST" "$MARKER" "$BLOCKED_HOST" "$MARKER"
+    } | write_hosts || return 1
+    flush_dns
+    success "$BLOCKED_HOST blocked"
+}
+
+unblock() {
+    if ! is_blocked; then
+        info "$BLOCKED_HOST is not blocked"
+        return 0
+    fi
+    sed "/${MARKER}\$/d" "$HOSTS_FILE" | write_hosts || return 1
+    flush_dns
+    success "$BLOCKED_HOST unblocked"
+}
+
+status() {
+    if is_blocked; then
+        echo "blocked"
+    else
+        echo "not blocked"
+        return 1
+    fi
+}
+
+main() {
+    case "${1:-}" in
+        -h|--help) show_usage ;;
+        -u|--unblock) unblock ;;
+        -s|--status) status ;;
+        "") block ;;
+        *)
+            error "Unknown option: $1"
+            show_usage >&2
+            return 2
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

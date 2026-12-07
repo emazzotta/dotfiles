@@ -856,13 +856,13 @@ complete -o default -F _complete_help_flags agedist asciicast2gif audio_silence_
   transcript-title uuidname videoloweraudio videormaudio videotoaudio videotox
 complete -F _complete_help_flags agy-resume bcrypt_hash claude-move claude-notify claude-resume claude-rm claude-sync \
   devbox-drive gunco \
-  impact-journal json_format leonardo_drive leonardo_start leonardo_vpn_toggle opencode-resume opencode-rm \
+  impact-journal json_format leoblock leonardo_drive leonardo_start leonardo_vpn_toggle opencode-resume opencode-rm \
   resolve-mcp-setup resolve-mcp-verify rm_old_gitlab_builds showip tmtoken
 complete -F _complete_nothing backup_mini_rsync bookmarks_backup cert_viewer_url codecost \
   coding_server cpu crontab_editor ctof datefmt dnscheckemail ftoc gac gacp git_average \
   git_squash_commits_last_n gitvid gp gpd gpdd gpgkbimport gpgkeyid gptcopy hsamba imgtovideo \
   import_gpg json_diff kill_unwanted_processes killportlisteners kmtom kw leonardo_password_refresh \
-  leonardo_updater lofi macexec mark mem mpcpwcompress mtokm nocontrib ocd openclipboardlinks \
+  leonardo_updater leounblock lofi macexec mark mem mpcpwcompress mtokm nocontrib ocd openclipboardlinks \
   playwright-launch-chrome-claude ports random regextest replace_action_plugin_version \
   rm_build_files rm_eclipse_project_files rm_launch_items rmmac session-convert sizefmt slugify \
   ssl_verify tailscale-toggle-exit-node tgb tgm tgup tldify tmbackup tpage tracks_stats \
