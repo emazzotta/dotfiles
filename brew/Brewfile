@@ -64,6 +64,7 @@ brew "mailsy"
 brew "mas"
 brew "maven"
 brew "minikube"
+brew "mtools" # flash-home-node writes Wi-Fi to the HAOS boot partition, which macOS cannot mount
 brew "mycli" # SQL Terminal Client
 brew "neofetch"
 brew "nmap"
