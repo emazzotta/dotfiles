@@ -1,9 +1,13 @@
 param()
 
+. "$PSScriptRoot\leorunlib.ps1"
+
 $Fast = $false
 $Quick = $false
 $Help = $false
 $Install = ""
+$MavenProperties = ""
+$DropLocal = ""
 $Branch = ""
 
 $i = 0
@@ -19,6 +23,8 @@ while ($i -lt $args.Count) {
                 $i++
             }
         }
+        '^-MavenProperties$' { $MavenProperties = $args[++$i] }
+        '^-DropLocal$' { $DropLocal = $args[++$i] }
         '^[^-]' { $Branch = $arg }
     }
     $i++
@@ -74,84 +80,6 @@ function Resolve-SettingsFlag {
     return ""
 }
 
-function Sync-GitBranch {
-    param(
-        [string]$ProjectPath,
-        [string]$BranchName = ""
-    )
-
-    Set-Location $ProjectPath
-
-    if ($BranchName) {
-        Write-Host "   Checking out branch: $BranchName" -ForegroundColor Cyan
-        git fetch origin
-        git checkout $BranchName
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "   Failed to checkout branch $BranchName" -ForegroundColor Red
-            exit 1
-        }
-    } else {
-        $currentBranch = git rev-parse --abbrev-ref HEAD 2>$null
-        Write-Host "   Using current branch: $currentBranch" -ForegroundColor DarkGray
-    }
-
-    Write-Host "   Pulling latest changes..." -ForegroundColor Cyan
-    git pull --ff-only
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "   Failed to pull latest changes" -ForegroundColor Red
-        exit 1
-    }
-}
-
-function Install-Project {
-    param(
-        [string]$ProjectSpec,
-        [string]$ProjectsDir,
-        [string]$BaseGitUrl
-    )
-
-    $ProjectSpec = $ProjectSpec.Trim()
-    $projectName = $ProjectSpec
-    $branchName = $null
-
-    if ($ProjectSpec -match '^(.+?)\[(.+?)\]$') {
-        $projectName = $Matches[1]
-        $branchName = $Matches[2]
-    }
-
-    Write-Host ""
-    Write-Host "Processing: $projectName" -ForegroundColor Cyan
-
-    $projectPath = Join-Path $ProjectsDir $projectName
-
-    if (-not (Test-Path $projectPath)) {
-        Write-Host "   Project not found, cloning..." -ForegroundColor Yellow
-        $cloneUrl = "$BaseGitUrl/$projectName.git"
-        Write-Host "   Clone URL: $cloneUrl" -ForegroundColor DarkGray
-
-        Set-Location $ProjectsDir
-        git clone $cloneUrl
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "   Failed to clone $projectName" -ForegroundColor Red
-            exit 1
-        }
-    }
-
-    Sync-GitBranch -ProjectPath $projectPath -BranchName $branchName
-
-    Write-Host "   Building with Maven..." -ForegroundColor Cyan
-    $settingsFlag = Resolve-SettingsFlag -ProjectDir $projectPath
-    $buildCmd = "mvn clean install -DskipTests $settingsFlag"
-    Write-Host "   Command: $buildCmd" -ForegroundColor DarkGray
-
-    Invoke-Maven $buildCmd
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "   Maven build failed for $projectName" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "   Build completed" -ForegroundColor Green
-}
-
 $logFile = "$env:TEMP\leorun.log"
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
@@ -200,6 +128,7 @@ if ($isSSH) {
         $localScriptPath = "$env:TEMP\leorun_temp.ps1"
         try {
             Copy-Item -Path $scriptPath -Destination $localScriptPath -Force
+            Copy-Item -Path (Join-Path $PSScriptRoot "leorunlib.ps1") -Destination $env:TEMP -Force
             $scriptPath = $localScriptPath
         } catch {
             Write-Host "   Failed to copy script locally: $($_.Exception.Message)" -ForegroundColor Yellow
@@ -210,6 +139,8 @@ if ($isSSH) {
     if ($Fast) { $arguments += "-Fast" }
     elseif ($Quick) { $arguments += "-Quick" }
     if ($Install) { $arguments += "-Install"; $arguments += "`"$Install`"" }
+    if ($MavenProperties) { $arguments += "-MavenProperties"; $arguments += "`"$MavenProperties`"" }
+    if ($DropLocal) { $arguments += "-DropLocal"; $arguments += "`"$DropLocal`"" }
     if ($Branch) { $arguments += "`"$Branch`"" }
 
     $argumentString = $arguments -join " "
@@ -309,29 +240,12 @@ if ($targetBranch) {
     git pull --ff-only
 }
 
-if ($Install) {
-    Write-Host ""
-    Write-Host "Processing install dependencies..." -ForegroundColor Cyan
-
-    $gitRemoteUrl = git remote get-url origin 2>$null
-    if (-not $gitRemoteUrl) {
-        Write-Host "Failed to get git remote origin" -ForegroundColor Red
-        exit 1
-    }
-
-    $baseGitUrl = $gitRemoteUrl -replace '/leonardo(\.git)?$', ''
-    $projectsDir = Split-Path -Parent $LEONARDO_DIR
-
-    foreach ($projectSpec in ($Install -split ',')) {
-        Install-Project -ProjectSpec $projectSpec -ProjectsDir $projectsDir -BaseGitUrl $baseGitUrl
-    }
-
-    Set-Location $LEONARDO_DIR
-    Write-Host ""
-    Write-Host "All install dependencies processed" -ForegroundColor Green
-}
+Initialize-Dependencies ([pscustomobject]@{ Install = $Install; DropLocal = $DropLocal })
+Set-Location $LEONARDO_DIR
 
 $MvnSettingsFlag = Resolve-SettingsFlag -ProjectDir $LEONARDO_DIR
+$MvnSettingsFlag += (Get-DependencyArguments ([pscustomobject]@{ MavenProperties = $MavenProperties }) |
+    ForEach-Object { " `"$_`"" }) -join ""
 $MvnRun = "mvn exec:exec -Prun-leonardo -DskipTests $MvnSettingsFlag -pl leonardo-leonardo"
 
 $Mode = if ($Fast) { "fast" } elseif ($Quick) { "quick" } else { "normal" }

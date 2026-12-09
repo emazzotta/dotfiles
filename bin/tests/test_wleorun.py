@@ -17,8 +17,9 @@ def recorded(calls):
 
 @pytest.fixture
 def wleorun(run_cli, calls):
-    def _wleorun(*args, branch="LEO-1-focus", script="wleorun", run="leorun"):
+    def _wleorun(*args, branch="LEO-1-focus", script="wleorun", run="leorun", deps=""):
         answer = f"echo {branch}" if branch else 'echo "Error: no branch" >&2; exit 1'
+        answer = f'if [ "$1" = --windows-deps-args ]; then printf "%s" "{deps}"; exit 0; fi\n{answer}'
         mocks = {run: f'echo "{run} $*" >> "{calls}"\n{answer}',
                  "vmup": f'echo vmup >> "{calls}"',
                  "ssh": f'printf "ssh %s\\n" "$*" >> "{calls}"'}
@@ -43,7 +44,15 @@ class TestWleorun:
 
         assert result.returncode == 0, result.stderr
         assert recorded()[0] == "leorun --print-branch focus"
+        assert "leorun --windows-deps-args" not in recorded()
         assert recorded()[-1] == ssh_running(" -i 'updater[feature]' --quick 'LEO-1-focus'")
+
+    def should_pass_the_picked_dependencies_before_the_branch(self, wleorun, recorded):
+        result = wleorun("focus", deps=" -Install 'updater[feature]' -DropLocal 'a:b'")
+
+        assert result.returncode == 0, result.stderr
+        assert recorded()[:2] == ["leorun --print-branch focus", "leorun --windows-deps-args"]
+        assert recorded()[-1] == ssh_running(" -Install 'updater[feature]' -DropLocal 'a:b' 'LEO-1-focus'")
 
     def should_run_the_branch_leorun_would_run_without_a_target(self, wleorun, recorded):
         result = wleorun("--fast", branch="main")
@@ -70,5 +79,5 @@ class TestWleorun:
         result = wleorun("-q", "focus", script=f"w{run}", run=run)
 
         assert result.returncode == 0, result.stderr
-        assert recorded() == [f"{run} --print-branch focus", "vmup",
+        assert recorded() == [f"{run} --print-branch focus", f"{run} --windows-deps-args", "vmup",
                               ssh_running(" -q 'LEO-1-focus'", run=run)]

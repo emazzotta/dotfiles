@@ -360,3 +360,38 @@ class TestOwnDependencies:
         assert result.returncode == 1
         assert "does not depend on nope" in result.stderr
         assert mvn_calls() == []
+
+
+class TestWindowsDependencyArguments:
+    def should_hand_the_picks_and_origins_versions_to_the_windows_script(
+            self, leorun, mvn_calls, git, clone, leonardo):
+        updater = clone("updater", "pom.xml")
+        module = updater / "ag.leonardo.update.client" / "pom.xml"
+        module.parent.mkdir()
+        module.write_text("<project>\n  <version>2.0-SNAPSHOT</version>\n</project>\n")
+        git(updater, "add", ".")
+        git(updater, "commit", "-m", "Add client")
+        git(updater, "push", "origin", "HEAD:feature")
+        license_manager = clone("license-manager")
+        (license_manager / "pom.xml").write_text("<project>\n  <version>3.1-SNAPSHOT</version>\n</project>\n")
+        git(license_manager, "add", "pom.xml")
+        git(license_manager, "commit", "-m", "Add pom")
+        git(license_manager, "push", "origin", "main")
+
+        result = leorun("--windows-deps-args", env={"LR_DEPS": "updater=feature,license-manager"})
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == (
+            " -Install 'license-manager[main],updater[feature]'"
+            " -MavenProperties 'licensefacade.version=3.1-SNAPSHOT,ag.leonardo.update.client.version=2.0-SNAPSHOT'"
+            " -DropLocal 'ag.leonardo:leonardo-commons,ag.leonardo:leonardo-commons-java,"
+            "ag.leonardo.core:core,ag.leonardo.core:core-new,ag.leonardo.core:tafeln,"
+            "ag.leonardo.leonardo:leonardo-documentation,ag.leonardo.leonardo:leonardo-help,"
+            "ag.leonardo.leonardo:help-utilities'")
+        assert mvn_calls() == []
+
+    def should_print_nothing_without_a_terminal_or_an_answer(self, leorun, leonardo):
+        result = leorun("--windows-deps-args")
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""

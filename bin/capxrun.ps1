@@ -76,6 +76,7 @@ if (Test-SshSession) {
     exit 0
 }
 
+Initialize-Dependencies $run
 Enter-Checkout -Repo "capitalisatorx" -GitLabName "capitalisator-x" -Branch $run.Branch
 $checkout = $PWD.Path
 Install-MissingHaspDlls
@@ -86,7 +87,7 @@ if ($run.Mode -ne "fast") {
         $build += "clean"
     }
     $build += "verify"
-    Invoke-Logged mvn ($build + @(Get-SettingsArguments))
+    Invoke-Logged mvn ($build + @(Get-SettingsArguments) + @(Get-DependencyArguments $run))
     Exit-OnFailure "Maven"
 }
 

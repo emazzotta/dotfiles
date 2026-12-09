@@ -150,6 +150,10 @@ lr_parse_args() {
                 lr_print_branch "${2:-}"
                 exit
                 ;;
+            --windows-deps-args)
+                ld_windows_args
+                exit
+                ;;
             -f|--fast)
                 LR_MODE="fast"
                 shift

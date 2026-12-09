@@ -33,6 +33,7 @@ if (Test-SshSession) {
     exit 0
 }
 
+Initialize-Dependencies $run
 Enter-Checkout -Repo "license-admin-tool" -GitLabName "license-admin-tool" -Branch $run.Branch
 $checkout = $PWD.Path
 
@@ -42,7 +43,7 @@ if ($run.Mode -ne "fast") {
     if ($run.Mode -eq "normal") {
         $build = @("clean") + $build
     }
-    Invoke-Logged mvn ($build + @(Get-SettingsArguments))
+    Invoke-Logged mvn ($build + @(Get-SettingsArguments) + @(Get-DependencyArguments $run))
     Exit-OnFailure "Maven"
 }
 

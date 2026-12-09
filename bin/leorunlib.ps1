@@ -1,4 +1,4 @@
-# Shared by lmtrun.ps1 and capxrun.ps1. Dot-source as: . "$PSScriptRoot\leorunlib.ps1"
+# Shared by leorun.ps1, lmtrun.ps1 and capxrun.ps1. Dot-source as: . "$PSScriptRoot\leorunlib.ps1"
 
 $ErrorActionPreference = "Stop"
 
@@ -7,10 +7,24 @@ $MacProjectsDir = "\\Mac\Home\Projects\leo-productions"
 $CommonsSettings = "commons/configs/maven_settings.xml"
 $script:LogFile = $null
 
+# The dependency options come from the Mac side, ld_windows_args in leodepslib.sh.
+$DependencyOptions = @{
+    "-i" = "Install"; "--install" = "Install"; "-Install" = "Install"
+    "-MavenProperties" = "MavenProperties"; "-DropLocal" = "DropLocal"
+}
+
 function Read-RunArguments {
     param([string[]]$Arguments)
-    $run = [pscustomobject]@{ Mode = "normal"; Branch = ""; Help = $false }
-    foreach ($arg in $Arguments) {
+    $run = [pscustomobject]@{
+        Mode = "normal"; Branch = ""; Help = $false; Install = ""; MavenProperties = ""; DropLocal = ""
+    }
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $arg = $Arguments[$i]
+        if ($DependencyOptions.ContainsKey($arg)) {
+            if (++$i -ge $Arguments.Count) { throw "$arg needs a value" }
+            $run.($DependencyOptions[$arg]) = $Arguments[$i]
+            continue
+        }
         switch -Regex ($arg) {
             '^(-f|--fast|-Fast)$' { $run.Mode = "fast"; break }
             '^(-q|--quick|-Quick)$' { $run.Mode = "quick"; break }
@@ -155,4 +169,59 @@ function Exit-OnFailure {
         Write-Log "Error: $What failed with exit code $LASTEXITCODE"
         exit $LASTEXITCODE
     }
+}
+
+function Split-List {
+    param([string]$List)
+    return @($List -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+# Removes the locally installed builds of group:artifact coordinates, so Maven
+# takes the released jars.
+function Remove-LocalBuilds {
+    param([string]$Artifacts)
+    $repository = Join-Path $env:USERPROFILE ".m2\repository"
+    foreach ($coordinate in (Split-List $Artifacts)) {
+        $group, $artifact = $coordinate.Split(":")
+        $artifactDir = Join-Path $repository (Join-Path ($group -replace '\.', '\') $artifact)
+        Get-ChildItem -Directory -Path $artifactDir -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path (Join-Path $_.FullName "maven-metadata-local.xml") } |
+            ForEach-Object {
+                Write-Log "Dropping local build $($_.FullName)"
+                Remove-Item -Recurse -Force $_.FullName
+            }
+    }
+}
+
+# Builds and installs one "repo" or "repo[branch]" from its checkout in $ProjectsDir.
+function Install-Dependency {
+    param([string]$Spec)
+    $repo, $branch = $Spec, ""
+    if ($Spec -match '^(.+?)\[(.+?)\]$') {
+        $repo, $branch = $Matches[1], $Matches[2]
+    }
+    Write-Log ""
+    Write-Log "Building $repo"
+    Push-Location
+    try {
+        Enter-Checkout -Repo $repo -GitLabName $repo -Branch $branch
+        Invoke-Logged mvn (@("clean", "install", "-DskipTests") + @(Get-SettingsArguments))
+        Exit-OnFailure "The $repo build"
+    } finally {
+        Pop-Location
+    }
+}
+
+function Initialize-Dependencies {
+    param($Run)
+    Remove-LocalBuilds $Run.DropLocal
+    foreach ($spec in (Split-List $Run.Install)) {
+        Install-Dependency $spec
+    }
+}
+
+# The -D overrides that make the run use the versions Initialize-Dependencies built.
+function Get-DependencyArguments {
+    param($Run)
+    return @(Split-List $Run.MavenProperties | ForEach-Object { "-D$_" })
 }

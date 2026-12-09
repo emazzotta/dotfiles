@@ -146,6 +146,10 @@ ld_branch_choices() {
     done
 }
 
+ld_origin_branches() {
+    git -C "$1" for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin | grep -vx HEAD
+}
+
 # Prints name=branch lines for the dependencies picked in gum dialogs.
 ld_ask() {
     local source picked name repo branch
@@ -160,11 +164,16 @@ ld_ask() {
         if ! gum spin --title "Fetching $name" -- git -C "$repo" fetch -q --prune origin; then
             echo "Warning: could not fetch $name, origin's branches may be out of date" >&2
         fi
-        branch=$(ld_branch_choices "$repo" | gum filter --header "$name: which branch?") || return 1
-        if [ "$branch" != "$LD_MAIN_CHECKOUT" ]; then
-            branch="${branch%% *}"
+        if [ "${LD_ORIGIN_ONLY:-false}" = true ]; then
+            branch=$(ld_origin_branches "$repo" | gum filter --header "$name: which branch on origin? (the VM builds from origin)") || return 1
+        else
+            branch=$(ld_branch_choices "$repo" | gum filter --header "$name: which branch?") || return 1
         fi
-        printf '%s=%s\n' "$name" "$branch"
+        if [ "$branch" = "$LD_MAIN_CHECKOUT" ]; then
+            printf '%s\n' "$name"
+        else
+            printf '%s=%s\n' "$name" "${branch%% *}"
+        fi
     done
 }
 
@@ -184,30 +193,80 @@ ld_is_known() {
     return 1
 }
 
-# Builds the picked dependencies in catalog order and drops the local builds
-# of the others; sets LD_MVN_ARGS so the run uses the built versions.
-ld_prepare_dependencies() {
-    local choices name entry built
-    if [ -z "${LR_DEPS:-}" ] && { [ ! -t 0 ] || ! command -v gum >/dev/null || ! command -v fzf >/dev/null; }; then
-        return 0
-    fi
-    choices=$(ld_choices) || { echo "Cancelled" >&2; exit 130; }
+ld_can_ask() {
+    [ -n "${LR_DEPS:-}" ] || { [ -t 0 ] && command -v gum >/dev/null && command -v fzf >/dev/null; }
+}
+
+ld_read_choices() {
+    local choices entry
+    choices=$(ld_choices) || { echo "Cancelled" >&2; return 130; }
     for entry in $choices; do
         if ! ld_is_known "${entry%%=*}"; then
             echo "Error: $LR_NAME does not depend on ${entry%%=*} (known: ${LR_OWN_DEPS[*]})" >&2
-            exit 1
+            return 1
         fi
     done
+    printf '%s\n' "$choices"
+}
+
+# Prints the branch picked for NAME, empty for its main checkout; fails when
+# NAME was not picked.
+ld_pick_for() {
+    local entry
+    for entry in $2; do
+        if [ "${entry%%=*}" = "$1" ]; then
+            case "$entry" in
+                *=*) printf '%s\n' "${entry#*=}" ;;
+                *) echo ;;
+            esac
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Builds the picked dependencies in catalog order and drops the local builds
+# of the others; sets LD_MVN_ARGS so the run uses the built versions.
+ld_prepare_dependencies() {
+    local choices name branch
+    ld_can_ask || return 0
+    choices=$(ld_read_choices) || exit $?
     for name in "${LR_OWN_DEPS[@]}"; do
-        built=false
-        for entry in $choices; do
-            if [ "${entry%%=*}" = "$name" ]; then
-                ld_build "$name" "$(sed -n 's/^[^=]*=//p' <<< "$entry")" || exit 1
-                built=true
-            fi
-        done
-        if [ "$built" = false ]; then
+        if branch=$(ld_pick_for "$name" "$choices"); then
+            ld_build "$name" "$branch" || exit 1
+        else
             ld_drop_local_builds "$name"
         fi
     done
+}
+
+# Prints the arguments that hand the picks to a .ps1 script on the Windows VM:
+# -Install for its clones, -MavenProperties with the versions origin's branch
+# declares, -DropLocal for the artifacts that come released.
+ld_windows_args() {
+    local choices name branch repo version install="" properties="" drop=""
+    ld_can_ask || return 0
+    choices=$(LD_ORIGIN_ONLY=true ld_read_choices) || exit $?
+    for name in "${LR_OWN_DEPS[@]}"; do
+        repo=$(ld_field "$name" repo)
+        if ! branch=$(ld_pick_for "$name" "$choices"); then
+            drop="$drop${drop:+,}$(ld_field "$name" artifacts | tr ' ' ',')"
+        else
+            if [ -z "$branch" ]; then
+                branch=$(git -C "$(ld_repo_dir "$name")" symbolic-ref --short refs/remotes/origin/HEAD) || exit 1
+                branch="${branch#origin/}"
+            fi
+            version=$(git -C "$(ld_repo_dir "$name")" show "origin/$branch:$(ld_field "$name" module)/pom.xml" \
+                | ld_pom_version -) || exit 1
+            if [ -z "$version" ]; then
+                echo "Error: no version in the $name pom on origin/$branch" >&2
+                exit 1
+            fi
+            install="$install${install:+,}${repo}[$branch]"
+            properties="$properties${properties:+,}$(ld_field "$name" property)=$version"
+        fi
+    done
+    [ -z "$install" ] || printf " -Install '%s'" "$install"
+    [ -z "$properties" ] || printf " -MavenProperties '%s'" "$properties"
+    [ -z "$drop" ] || printf " -DropLocal '%s'" "$drop"
 }
