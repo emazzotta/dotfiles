@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
             asks_deps=false
             shift 2
             ;;
-        -f|--fast)
+        -f|--fast|-h|--help)
             ps_args="$ps_args $1"
             asks_deps=false
             shift

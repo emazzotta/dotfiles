@@ -200,6 +200,10 @@ function Install-Dependency {
     if ($Spec -match '^(.+?)\[(.+?)\]$') {
         $repo, $branch = $Matches[1], $Matches[2]
     }
+    $checkout = Join-Path $ProjectsDir $repo
+    if (-not $branch -and (Test-Path $checkout)) {
+        $branch = git -C $checkout rev-parse --abbrev-ref HEAD
+    }
     Write-Log ""
     Write-Log "Building $repo"
     Push-Location

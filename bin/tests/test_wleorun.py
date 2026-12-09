@@ -47,6 +47,12 @@ class TestWleorun:
         assert "leorun --windows-deps-args" not in recorded()
         assert recorded()[-1] == ssh_running(" -i 'updater[feature]' --quick 'LEO-1-focus'")
 
+    def should_show_the_help_without_asking_for_dependencies(self, wleorun, recorded):
+        result = wleorun("-h")
+
+        assert result.returncode == 0, result.stderr
+        assert "leorun --windows-deps-args" not in recorded()
+
     def should_pass_the_picked_dependencies_before_the_branch(self, wleorun, recorded):
         result = wleorun("focus", deps=" -Install 'updater[feature]' -DropLocal 'a:b'")
 
