@@ -61,12 +61,16 @@ source envify MAC_SUDO_PW 2>/dev/null
 
 pw_fifo=$(mktemp -u /tmp/.sudo_pw.XXXXXX)
 askpass=$(mktemp /tmp/.sudo_askpass.XXXXXX)
-trap 'rm -f "$pw_fifo" "$askpass"' EXIT
+writer_pid=""
+# A writer that no askpass ever read stays blocked on the FIFO, holding
+# the password, unless it is killed.
+trap 'if [[ -n "$writer_pid" ]]; then kill "$writer_pid" 2>/dev/null || true; fi; rm -f "$pw_fifo" "$askpass"' EXIT
 
 mkfifo -m 600 "$pw_fifo"
 chmod 700 "$askpass"
 printf '#!/bin/sh\ncat "%s"\n' "$pw_fifo" > "$askpass"
 
 printf '%s\n' "$MAC_SUDO_PW" > "$pw_fifo" &
+writer_pid=$!
 
 SUDO_ASKPASS="$askpass" /usr/bin/sudo -A "$@"
