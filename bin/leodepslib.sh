@@ -111,17 +111,39 @@ ld_build() {
     LD_MVN_ARGS+=("-D$(ld_field "$name" property)=$version")
 }
 
-# The main checkout, worktrees and local branches, then the branches only
-# origin has, as origin/<branch>.
+ld_worktree_branches() {
+    git -C "$1" worktree list --porcelain | awk '
+        /^worktree / { path = substr($0, 10) }
+        /^branch / && path ~ /\/\.claude\/worktrees\// { sub("refs/heads/", "", $2); print $2 }'
+}
+
+ld_branch_label() {
+    local where="local"
+    if grep -qxF -- "$1" <<< "$2"; then
+        where="worktree"
+    fi
+    if grep -qxF -- "$1" <<< "$3"; then
+        printf '%s, on origin\n' "$where"
+    else
+        printf '%s, not on origin\n' "$where"
+    fi
+}
+
+# Every branch with where it lives: in a worktree, local, on origin.
 ld_branch_choices() {
-    local repo="$1"
+    local repo="$1" worktrees locals remotes branch
+    worktrees=$(ld_worktree_branches "$repo")
+    locals=$(git -C "$repo" for-each-ref --format='%(refname:lstrip=2)' refs/heads)
+    remotes=$(git -C "$repo" for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin | grep -vx HEAD)
     printf '%s\n' "$LD_MAIN_CHECKOUT"
-    {
-        ld_in_repo "$repo" lr_worktree_names
-        git -C "$repo" for-each-ref --format='%(refname:lstrip=2)' refs/heads
-    } 2>/dev/null | sort -u
-    git -C "$repo" for-each-ref --format='%(refname:lstrip=2)' refs/remotes/origin | grep -vx 'origin/HEAD' \
-        | grep -vxF -f <(git -C "$repo" for-each-ref --format='origin/%(refname:lstrip=2)' refs/heads) || true
+    for branch in $locals; do
+        printf '%-50s (%s)\n' "$branch" "$(ld_branch_label "$branch" "$worktrees" "$remotes")"
+    done
+    for branch in $remotes; do
+        if ! grep -qxF -- "$branch" <<< "$locals"; then
+            printf '%-50s (origin only)\n' "$branch"
+        fi
+    done
 }
 
 # Prints name=branch lines for the dependencies picked in gum dialogs.
@@ -138,8 +160,11 @@ ld_ask() {
         if ! gum spin --title "Fetching $name" -- git -C "$repo" fetch -q --prune origin; then
             echo "Warning: could not fetch $name, origin's branches may be out of date" >&2
         fi
-        branch=$(ld_branch_choices "$repo" | gum filter --header "$name: branch, worktree or origin/<branch>") || return 1
-        printf '%s=%s\n' "$name" "${branch#origin/}"
+        branch=$(ld_branch_choices "$repo" | gum filter --header "$name: which branch?") || return 1
+        if [ "$branch" != "$LD_MAIN_CHECKOUT" ]; then
+            branch="${branch%% *}"
+        fi
+        printf '%s=%s\n' "$name" "$branch"
     done
 }
 
