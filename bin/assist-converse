@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Answer one Assist sentence with Claude, acting on Home Assistant through its MCP server.
+
+The web terminal runs this as CONVERSE_COMMAND on the dev box (its UC-076): stdin holds one
+JSON object {"text", "conversation_id", "language", "home_assistant_token"}, and the answer to
+speak goes to stdout. Any failure exits nonzero with nothing on stdout. The token reaches Claude
+only through the child's environment, never argv or disk. Claude runs under the box's
+subscription login, so ANTHROPIC_API_KEY is dropped from that environment.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from subprocess import SubprocessError, run
+from typing import Any, Final
+
+MODEL: Final = "haiku"
+# The web terminal ends the command after 30 s; giving up first leaves no orphaned model call.
+TIMEOUT_SECONDS: Final = 27
+FOLLOW_UP_SECONDS: Final = 300
+BAD_INPUT_EXIT: Final = 2
+NO_ANSWER_EXIT: Final = 1
+TOKEN_VARIABLE: Final = "HOME_ASSISTANT_ASSIST_TOKEN"
+MCP_SERVER: Final = "home-assistant"
+MCP_CONFIG: Final = {"mcpServers": {MCP_SERVER: {
+    "type": "http",
+    "url": "https://homeassistant.asymptote-bass.ts.net/api/mcp",
+    "headers": {"Authorization": f"Bearer ${{{TOKEN_VARIABLE}}}"},
+}}}
+PROMPT: Final = """\
+You are the voice assistant of a home, reached through Home Assistant's Assist. Reply in the \
+language with code {language}.
+- Your reply is spoken aloud: one or two short sentences, no markdown, no lists, no emoji.
+- Act and read through the Home Assistant tools. Before answering a question about the home, \
+read the current states with the live context tool.
+- Never say something happened unless a tool confirmed it. When no device fits or the request \
+is unclear, say so in one sentence.
+"""
+
+
+def claude() -> str:
+    """The SSH session has the system PATH only, where the installer's link is not."""
+    return shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "assist-converse"
+
+
+def read_request(raw: str) -> dict[str, Any] | None:
+    try:
+        request = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(request, dict):
+        return None
+    if not str(request.get("text") or "").strip() or not request.get("home_assistant_token"):
+        return None
+    return request
+
+
+def recent_sessions(path: Path, now: float) -> dict[str, dict[str, Any]]:
+    try:
+        sessions = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {key: value for key, value in sessions.items()
+            if isinstance(value, dict) and now - value.get("at", 0) < FOLLOW_UP_SECONDS}
+
+
+def remember(path: Path, sessions: dict[str, dict[str, Any]], conversation_id: str, session_id: str, now: float) -> None:
+    sessions[conversation_id] = {"session": session_id, "at": now}
+    path.write_text(json.dumps(sessions))
+
+
+def command(language: str, mcp_config: Path, resume: str | None) -> list[str]:
+    return [
+        claude(), "-p", "--model", MODEL, "--system-prompt", PROMPT.format(language=language),
+        "--tools", "", "--allowedTools", f"mcp__{MCP_SERVER}", "--strict-mcp-config",
+        "--mcp-config", str(mcp_config), "--setting-sources", "", "--disable-slash-commands",
+        "--output-format", "json", *(["--resume", resume] if resume else []),
+    ]
+
+
+def child_environment(token: str) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key != "ANTHROPIC_API_KEY"}
+    env[TOKEN_VARIABLE] = token
+    return env
+
+
+def ask(request: dict[str, Any], workdir: Path, resume: str | None) -> tuple[str, str] | None:
+    """The spoken answer and Claude's session id, or None."""
+    mcp_config = workdir / "mcp.json"
+    mcp_config.write_text(json.dumps(MCP_CONFIG))
+    try:
+        result = run(command(str(request.get("language") or "en"), mcp_config, resume),
+                     input=str(request["text"]).strip(), cwd=workdir, env=child_environment(str(request["home_assistant_token"])),
+                     capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+    except (SubprocessError, OSError):
+        return None
+    try:
+        reply = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    answer = str(reply.get("result") or "").strip() if isinstance(reply, dict) else ""
+    if result.returncode != 0 or reply.get("is_error") or not answer:
+        return None
+    return answer, str(reply.get("session_id") or "")
+
+
+def main() -> int:
+    request = read_request(sys.stdin.read())
+    if request is None:
+        print("assist-converse: stdin needs JSON with text and home_assistant_token", file=sys.stderr)
+        return BAD_INPUT_EXIT
+    workdir = state_dir() / "work"
+    workdir.mkdir(parents=True, exist_ok=True)
+    sessions_file = state_dir() / "sessions.json"
+    now = time.time()
+    sessions = recent_sessions(sessions_file, now)
+    conversation_id = str(request.get("conversation_id") or "")
+    previous = sessions.get(conversation_id, {}).get("session") if conversation_id else None
+    answer = ask(request, workdir, previous)
+    if answer is None:
+        print("assist-converse: Claude gave no answer", file=sys.stderr)
+        return NO_ANSWER_EXIT
+    text, session_id = answer
+    if conversation_id and session_id:
+        remember(sessions_file, sessions, conversation_id, session_id, now)
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
