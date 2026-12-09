@@ -126,8 +126,9 @@ ld_ask() {
     source=$(gum choose --header "Dependencies maintained by Leonardo developers" \
         "$LD_RELEASED" "$LD_FROM_BRANCHES") || return 1
     [ "$source" = "$LD_FROM_BRANCHES" ] || return 0
-    picked=$(gum choose --no-limit --header "Build which from a branch or worktree? (space selects)" \
-        "${LR_OWN_DEPS[@]}") || return 1
+    picked=$(printf '%s\n' "${LR_OWN_DEPS[@]}" | fzf --multi --bind space:toggle+down \
+        --layout=reverse --height=~12 --no-info --marker='✓' --pointer='>' \
+        --header "Build which from a branch or worktree? (space selects, enter confirms)") || return 1
     for name in $picked; do
         repo=$(ld_repo_dir "$name")
         gum spin --title "Fetching $name" -- git -C "$repo" fetch -q origin || true
@@ -156,7 +157,7 @@ ld_is_known() {
 # of the others; sets LD_MVN_ARGS so the run uses the built versions.
 ld_prepare_dependencies() {
     local choices name entry built
-    if [ -z "${LR_DEPS:-}" ] && { [ ! -t 0 ] || ! command -v gum >/dev/null; }; then
+    if [ -z "${LR_DEPS:-}" ] && { [ ! -t 0 ] || ! command -v gum >/dev/null || ! command -v fzf >/dev/null; }; then
         return 0
     fi
     choices=$(ld_choices) || { echo "Cancelled" >&2; exit 130; }
