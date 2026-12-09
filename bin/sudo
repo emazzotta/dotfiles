@@ -6,6 +6,43 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exec /usr/bin/sudo "$@"
 fi
 
+# True when sudo's own options (before the command) contain -n.
+wants_noninteractive() {
+    local arg flags i
+    while [[ $# -gt 0 ]]; do
+        arg="$1"
+        shift
+        case "$arg" in
+            --non-interactive) return 0 ;;
+            --) return 1 ;;
+            --*=*) ;;
+            --close-from|--chdir|--group|--host|--prompt|--chroot|--role|--type|--command-timeout|--other-user|--user)
+                shift || true ;;
+            --*) ;;
+            -?*)
+                flags="${arg#-}"
+                for ((i = 0; i < ${#flags}; i++)); do
+                    case "${flags:i:1}" in
+                        n) return 0 ;;
+                        C|D|g|p|R|r|T|t|U|u)
+                            if [[ $((i + 1)) -eq ${#flags} ]]; then
+                                shift || true
+                            fi
+                            break ;;
+                    esac
+                done ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# -n forbids any prompt, Touch ID included: the real sudo succeeds on a
+# cached ticket or fails at once.
+if wants_noninteractive "$@"; then
+    exec /usr/bin/sudo "$@"
+fi
+
 if /usr/bin/sudo -n true 2>/dev/null; then
     exec /usr/bin/sudo "$@"
 fi
