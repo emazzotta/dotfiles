@@ -111,13 +111,17 @@ ld_build() {
     LD_MVN_ARGS+=("-D$(ld_field "$name" property)=$version")
 }
 
+# The main checkout, worktrees and local branches, then the branches only
+# origin has, as origin/<branch>.
 ld_branch_choices() {
     local repo="$1"
     printf '%s\n' "$LD_MAIN_CHECKOUT"
     {
-        git -C "$repo" wt --complete add
         ld_in_repo "$repo" lr_worktree_names
+        git -C "$repo" for-each-ref --format='%(refname:lstrip=2)' refs/heads
     } 2>/dev/null | sort -u
+    git -C "$repo" for-each-ref --format='%(refname:lstrip=2)' refs/remotes/origin | grep -vx 'origin/HEAD' \
+        | grep -vxF -f <(git -C "$repo" for-each-ref --format='origin/%(refname:lstrip=2)' refs/heads) || true
 }
 
 # Prints name=branch lines for the dependencies picked in gum dialogs.
@@ -131,9 +135,11 @@ ld_ask() {
         --header "Build which from a branch or worktree? (space selects, enter confirms)") || return 1
     for name in $picked; do
         repo=$(ld_repo_dir "$name")
-        gum spin --title "Fetching $name" -- git -C "$repo" fetch -q origin || true
-        branch=$(ld_branch_choices "$repo" | gum filter --header "$name: branch or worktree") || return 1
-        printf '%s=%s\n' "$name" "$branch"
+        if ! gum spin --title "Fetching $name" -- git -C "$repo" fetch -q --prune origin; then
+            echo "Warning: could not fetch $name, origin's branches may be out of date" >&2
+        fi
+        branch=$(ld_branch_choices "$repo" | gum filter --header "$name: branch, worktree or origin/<branch>") || return 1
+        printf '%s=%s\n' "$name" "${branch#origin/}"
     done
 }
 

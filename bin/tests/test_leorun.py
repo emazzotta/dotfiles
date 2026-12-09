@@ -325,6 +325,22 @@ class TestOwnDependencies:
                                (real(leonardo), f"{BUILD} {property}"),
                                (real(leonardo), f"{RUN} {property}")]
 
+    def should_build_a_branch_only_origin_has_in_a_new_worktree(
+            self, leorun, mvn_calls, git, tmp_path, clone, leonardo):
+        updater = clone("updater", "pom.xml")
+        module = updater / "ag.leonardo.update.client" / "pom.xml"
+        module.parent.mkdir()
+        module.write_text("<project>\n  <version>1.0-SNAPSHOT</version>\n</project>\n")
+        git(updater, "add", ".")
+        git(updater, "commit", "-m", "Add client")
+        git(updater, "push", "origin", "HEAD:feature")
+        git(updater, "branch", "-D", "-r", "origin/feature")
+
+        result = leorun(env={"LR_DEPS": "updater=feature"})
+
+        assert result.returncode == 0, result.stderr
+        assert mvn_calls()[0] == (real(updater / WORKTREES / "feature"), INSTALL)
+
     def should_drop_local_builds_when_taking_the_released_jars(self, leorun, mvn_calls, home, leonardo):
         version = home / ".m2" / "repository" / "ag" / "leonardo" / "utilities" / "licensefacade" / "1-SNAPSHOT"
         version.mkdir(parents=True)
