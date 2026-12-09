@@ -3,12 +3,15 @@
 # for leorun, lmtrun and capxrun.
 # Source as: source "${BASH_SOURCE[0]%/*}/leorunlib.sh"
 # The consumer sets LR_NAME, LR_DIR (its main checkout), LR_MARKER (a file
-# that only its checkouts hold) and LR_JAVA, and defines show_help. Setting
+# that only its checkouts hold), LR_JAVA and LR_OWN_DEPS (see leodepslib.sh),
+# and defines show_help. Setting
 # LR_ACCEPTS_INSTALL=true makes lr_parse_args accept -i/--install.
 # shellcheck disable=SC2034  # the LR_ globals are read by the sourcing script
 
 # shellcheck source=javalib.sh
 source "${BASH_SOURCE[0]%/*}/javalib.sh"
+# shellcheck source=leodepslib.sh
+source "${BASH_SOURCE[0]%/*}/leodepslib.sh"
 
 export LEONARDO_PROJECTS="$HOME/Projects/leo-productions"
 readonly LR_WORKTREE_DIR=".claude/worktrees"
@@ -36,7 +39,7 @@ lr_resolve_settings_args() {
 }
 
 lr_run_mvn() {
-    mvn "$@" ${LR_MVN_SETTINGS_ARGS[@]+"${LR_MVN_SETTINGS_ARGS[@]}"}
+    mvn "$@" ${LR_MVN_SETTINGS_ARGS[@]+"${LR_MVN_SETTINGS_ARGS[@]}"} ${LD_MVN_ARGS[@]+"${LD_MVN_ARGS[@]}"}
 }
 
 lr_git() {
@@ -177,7 +180,8 @@ lr_parse_args() {
 }
 
 # Resolves LR_TARGET to a checkout, enters it as LR_RUN_DIR, switches to
-# LR_JAVA and picks the checkout's Maven settings.
+# LR_JAVA, picks the checkout's Maven settings and, unless the run reuses the
+# last build or installs with -i, where our own dependencies come from.
 lr_enter_checkout() {
     if ! lr_is_checkout "$LR_DIR"; then
         echo "Error: $LR_NAME project not found (missing $LR_MARKER in $LR_DIR)" >&2
@@ -194,4 +198,7 @@ lr_enter_checkout() {
     fi
 
     lr_resolve_settings_args "$LR_RUN_DIR"
+    if [ "$LR_MODE" != fast ] && [ -z "$LR_INSTALL" ]; then
+        ld_prepare_dependencies
+    fi
 }

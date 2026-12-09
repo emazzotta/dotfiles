@@ -34,6 +34,8 @@ EXAMPLES:
     leorun -i "updater[feature-branch]" -f       Install with specific branch (quoted!)
     leorun --install "updater[main],license"     Multiple projects, one with branch
 
+$LD_HELP
+
 EOF
 }
 
@@ -42,6 +44,7 @@ LR_DIR="$LEONARDO_PROJECTS/leonardo"
 LR_MARKER="$RUN_MODULE/pom.xml"
 LR_JAVA="$JAVA_VERSION"
 LR_ACCEPTS_INSTALL=true
+LR_OWN_DEPS=(commons license-manager core updater help)
 
 git_sync_branch() {
     local project_path="$1"

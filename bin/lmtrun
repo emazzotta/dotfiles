@@ -14,6 +14,7 @@ LR_NAME="LMT"
 LR_DIR="$LEONARDO_PROJECTS/license-admin-tool"
 LR_MARKER="src/main/java/ag/leonardo/license/admin/tool/LicenseAdminTool.java"
 LR_JAVA="25"
+LR_OWN_DEPS=(commons license-manager)
 
 show_help() {
     cat <<EOF
@@ -33,6 +34,8 @@ EXAMPLES:
     lmtrun                  Run in normal mode (clean + compile + run)
     lmtrun -f               Run the last build again
     lmtrun -q feature       Compile and run the worktree holding feature
+
+$LD_HELP
 
 EOF
 }

@@ -16,6 +16,7 @@ LR_NAME="Capitalisator"
 LR_DIR="$LEONARDO_PROJECTS/capitalisatorx"
 LR_MARKER="$POM"
 LR_JAVA="25"
+LR_OWN_DEPS=(commons license-manager core updater)
 
 show_help() {
     cat <<EOF
@@ -37,6 +38,8 @@ EXAMPLES:
     capxrun                 Run in normal mode (clean + build + run)
     capxrun -f              Run the last build again
     capxrun -q feature      Build and run the worktree holding feature
+
+$LD_HELP
 
 EOF
 }

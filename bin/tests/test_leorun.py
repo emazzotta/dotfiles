@@ -81,9 +81,9 @@ def mvn_calls(mvn_log):
 
 @pytest.fixture
 def leorun(run_cli, git_env, home, tmp_path, mvn_log):
-    def _leorun(*args, cwd=None):
+    def _leorun(*args, cwd=None, env=None):
         env = {**git_env, "HOME": str(home),
-               "SDKMAN_CANDIDATES_DIR": str(home / ".sdkman" / "candidates")}
+               "SDKMAN_CANDIDATES_DIR": str(home / ".sdkman" / "candidates"), **(env or {})}
         mocks = {"mvn": f'printf "%s\\t%s\\n" "$PWD" "$*" >> "{mvn_log}"', "sdk": ":"}
         return run_cli("leorun", list(args), env_extra=env, mock_bins=mocks, cwd=cwd or tmp_path)
     return _leorun
@@ -307,3 +307,40 @@ class TestCompletion:
 
         assert result.returncode == 0, result.stderr
         assert result.stdout == ""
+
+
+class TestOwnDependencies:
+    def should_build_a_picked_dependency_and_run_against_its_version(
+            self, leorun, mvn_calls, git, home, clone, leonardo):
+        updater = clone("updater", "pom.xml")
+        module = updater / "ag.leonardo.update.client" / "pom.xml"
+        module.parent.mkdir()
+        module.write_text("<project>\n  <parent>\n    <version>9.9.9-SNAPSHOT</version>\n  </parent>\n</project>\n")
+
+        result = leorun(env={"LR_DEPS": "updater"})
+
+        assert result.returncode == 0, result.stderr
+        property = "-Dag.leonardo.update.client.version=9.9.9-SNAPSHOT"
+        assert mvn_calls() == [(real(updater), INSTALL),
+                               (real(leonardo), f"{BUILD} {property}"),
+                               (real(leonardo), f"{RUN} {property}")]
+
+    def should_drop_local_builds_when_taking_the_released_jars(self, leorun, mvn_calls, home, leonardo):
+        version = home / ".m2" / "repository" / "ag" / "leonardo" / "utilities" / "licensefacade" / "1-SNAPSHOT"
+        version.mkdir(parents=True)
+        (version / "maven-metadata-local.xml").write_text("<metadata/>")
+        released = version.parent / "2"
+        released.mkdir()
+
+        result = leorun(env={"LR_DEPS": "released"})
+
+        assert result.returncode == 0, result.stderr
+        assert not version.exists() and released.exists()
+        assert mvn_calls() == built_and_ran(leonardo)
+
+    def should_refuse_a_dependency_it_does_not_know(self, leorun, mvn_calls, leonardo):
+        result = leorun(env={"LR_DEPS": "nope"})
+
+        assert result.returncode == 1
+        assert "does not depend on nope" in result.stderr
+        assert mvn_calls() == []
