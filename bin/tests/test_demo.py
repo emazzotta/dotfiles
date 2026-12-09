@@ -215,7 +215,13 @@ class TestConfig:
 @pytest.fixture
 def github_api():
     requests = []
-    versions = [{"id": n, "created_at": f"2026-11-0{n}T00:00:00Z"} for n in (2, 3, 1)]
+    versions = [
+        {"id": n, "name": f"sha256:img{n}", "created_at": f"2026-11-0{n}T00:00:00Z",
+         "metadata": {"container": {"tags": [f"2026110{n}000000"]}}}
+        for n in (2, 3, 1)
+    ]
+    manifests = {f"sha256:img{n}": {"mediaType": "application/vnd.oci.image.manifest.v1+json"} for n in (1, 2, 3)}
+    state = SimpleNamespace(versions=versions, manifests=manifests, registry_status=200)
 
     class Handler(BaseHTTPRequestHandler):
         def _record(self, status, body=b""):
@@ -226,7 +232,18 @@ def github_api():
             self.wfile.write(body)
 
         def do_GET(self):
-            self._record(200, json.dumps(versions).encode())
+            if self.path.startswith("/token?"):
+                self._record(state.registry_status, json.dumps({"token": "reg-bearer"}).encode())
+                return
+            if "/manifests/" in self.path:
+                digest = self.path.rsplit("/manifests/", 1)[1]
+                manifest = state.manifests.get(digest)
+                if state.registry_status != 200 or manifest is None:
+                    self._record(500 if state.registry_status != 200 else 404)
+                else:
+                    self._record(200, json.dumps(manifest).encode())
+                return
+            self._record(200, json.dumps(state.versions).encode())
 
         def do_DELETE(self):
             self._record(204)
@@ -236,7 +253,7 @@ def github_api():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}", requests=requests)
+    yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}", requests=requests, state=state)
     server.shutdown()
 
 
@@ -297,6 +314,7 @@ echo "perla: https://perla-demo.plexius.ch (release r3)"''',
             "KUBECONFIG": str(tmp_path / "no-kubeconfig"),
             "DEMO_SERVICE_ACCOUNT_TOKEN": str(tmp_path / "no-token"),
             "DEMO_GITHUB_API": github_api.url,
+            "DEMO_REGISTRY_API": github_api.url,
             "DEMO_MOUNTINFO": str(tmp_path / "no-mountinfo"),
             "DOCKER_HOST": "",
             "GHCR_DEMO_TOKEN": TOKEN,
@@ -425,10 +443,47 @@ class TestPushContainer:
     def should_keep_only_the_two_newest_images(self, demo, tmp_path):
         result = demo(["push"], cwd=project(tmp_path / "plexius", {"Dockerfile": CADDY}))
 
-        assert [(method, path) for method, path, _ in result.github] == [
-            ("GET", "/user/packages/container/demo-plexius/versions?per_page=100"),
-            ("DELETE", "/user/packages/container/demo-plexius/versions/1"),
+        deletes = [(method, path) for method, path, _ in result.github if method == "DELETE"]
+        assert deletes == [("DELETE", "/user/packages/container/demo-plexius/versions/1")]
+
+    def should_keep_child_manifests_referenced_by_kept_oci_indexes(self, demo, tmp_path, github_api):
+        github_api.state.versions = [
+            {"id": 30, "name": "sha256:idx3", "created_at": "2026-12-08T21:57:46Z",
+             "metadata": {"container": {"tags": ["20261208215739"]}}},
+            {"id": 29, "name": "sha256:att3", "created_at": "2026-12-08T21:57:45Z",
+             "metadata": {"container": {"tags": []}}},
+            {"id": 28, "name": "sha256:arm3", "created_at": "2026-12-08T21:57:44Z",
+             "metadata": {"container": {"tags": []}}},
+            {"id": 20, "name": "sha256:idx2", "created_at": "2026-12-07T10:00:02Z",
+             "metadata": {"container": {"tags": ["20261207100000"]}}},
+            {"id": 19, "name": "sha256:arm2", "created_at": "2026-12-07T10:00:01Z",
+             "metadata": {"container": {"tags": []}}},
+            {"id": 10, "name": "sha256:idx1", "created_at": "2026-12-06T10:00:02Z",
+             "metadata": {"container": {"tags": ["20261206100000"]}}},
+            {"id": 9, "name": "sha256:arm1", "created_at": "2026-12-06T10:00:01Z",
+             "metadata": {"container": {"tags": []}}},
+            {"id": 8, "name": "sha256:att1", "created_at": "2026-12-06T10:00:00Z",
+             "metadata": {"container": {"tags": []}}},
         ]
+        github_api.state.manifests = {
+            "sha256:idx3": {"manifests": [{"digest": "sha256:arm3"}, {"digest": "sha256:att3"}]},
+            "sha256:idx2": {"manifests": [{"digest": "sha256:arm2"}]},
+        }
+
+        result = demo(["push"], cwd=project(tmp_path / "leonardo", {"Dockerfile": CADDY}))
+
+        assert result.returncode == 0, result.stderr
+        deletes = [path.rsplit("/", 1)[1] for method, path, _ in result.github if method == "DELETE"]
+        assert deletes == ["10", "9", "8"]
+
+    def should_not_delete_versions_when_registry_lookup_fails(self, demo, tmp_path, github_api):
+        github_api.state.registry_status = 500
+
+        result = demo(["push"], cwd=project(tmp_path / "leonardo", {"Dockerfile": CADDY}))
+
+        assert result.returncode == 0, result.stderr
+        assert not [call for call in result.github if call[0] == "DELETE"]
+        assert "old images stay in ghcr.io/emazzotta/demo-leonardo" in result.stdout + result.stderr
 
     def should_roll_back_an_update_that_never_gets_ready(self, demo, tmp_path):
         site = project(tmp_path / "plexius", {"Dockerfile": CADDY})

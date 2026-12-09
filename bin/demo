@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import json
 import os
 import re
@@ -92,6 +93,13 @@ users:
       token: tailscale-managed
 """
 GITHUB_API: Final = os.environ.get("DEMO_GITHUB_API", "https://api.github.com")
+REGISTRY_API: Final = os.environ.get("DEMO_REGISTRY_API", "https://ghcr.io")
+MANIFEST_ACCEPT: Final = (
+    "application/vnd.oci.image.index.v1+json, "
+    "application/vnd.docker.distribution.manifest.list.v2+json, "
+    "application/vnd.oci.image.manifest.v1+json, "
+    "application/vnd.docker.distribution.manifest.v2+json"
+)
 DEMO_MOUNTINFO: Final = Path(os.environ.get("DEMO_MOUNTINFO", MOUNTINFO))
 BRIDGE_ENDPOINT: Final = "demo-push"
 BRIDGE_FLAG: Final = "--bridge-push"
@@ -613,16 +621,55 @@ def github(method: str, path: str, token: str) -> object:
     return json.loads(body) if body else None
 
 
+def version_tags(version: Mapping[str, object]) -> list[str]:
+    metadata = version.get("metadata")
+    container = metadata.get("container") if isinstance(metadata, dict) else None
+    tags = container.get("tags") if isinstance(container, dict) else None
+    return [tag for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else []
+
+
+def registry_token(name: str, token: str) -> str:
+    credentials = base64.b64encode(f"{REGISTRY_USER}:{token}".encode()).decode("ascii")
+    url = f"{REGISTRY_API}/token?scope=repository:{REGISTRY_USER}/demo-{name}:pull"
+    request = urllib.request.Request(url, headers={"Authorization": f"Basic {credentials}"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())["token"]
+
+
+def child_digests(name: str, digest: str, bearer: str) -> set[str]:
+    url = f"{REGISTRY_API}/v2/{REGISTRY_USER}/demo-{name}/manifests/{digest}"
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}", "Accept": MANIFEST_ACCEPT})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        manifest = json.loads(response.read())
+    entries = manifest.get("manifests")
+    if not isinstance(entries, list):
+        return set()
+    return {entry["digest"] for entry in entries if isinstance(entry, dict) and isinstance(entry.get("digest"), str)}
+
+
+def kept_digests(name: str, kept: Sequence[Mapping[str, object]], token: str) -> set[str]:
+    digests = {str(version["name"]) for version in kept}
+    bearer = registry_token(name, token)
+    for version in kept:
+        digests.update(child_digests(name, str(version["name"]), bearer))
+    return digests
+
+
 def prune_images(name: str, token: str) -> None:
     package = f"/user/packages/container/demo-{name}"
     try:
         versions = github("GET", f"{package}/versions?per_page=100", token)
         newest_first = sorted(versions, key=lambda version: version["created_at"], reverse=True) \
             if isinstance(versions, list) else []
-        stale = newest_first[IMAGE_VERSIONS_KEPT:]
+        kept = [version for version in newest_first if version_tags(version)][:IMAGE_VERSIONS_KEPT]
+        if not kept:
+            return
+        protected = kept_digests(name, kept, token)
+        stale = [version for version in newest_first if str(version["name"]) not in protected]
+        stale.sort(key=lambda version: not version_tags(version))
         for version in stale:
             github("DELETE", f"{package}/versions/{version['id']}", token)
-    except (urllib.error.URLError, KeyError, TypeError) as failure:
+    except (urllib.error.URLError, json.JSONDecodeError, KeyError, TypeError) as failure:
         warn(f"{name}: old images stay in {REGISTRY}/demo-{name}: {failure}")
 
 
