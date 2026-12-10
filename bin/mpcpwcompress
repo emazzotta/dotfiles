@@ -1,22 +1,57 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
 
+# shellcheck source=shelllog.sh
 source "$(dirname "${BASH_SOURCE[0]}")/shelllog.sh"
 
-SOURCE_DIR="${DESKDIR}/MPC"
-DEST_DIR="${GDRIVEDIR}/Dokumente/Zipped_PW"
-ARCHIVE_NAME="MPC.7z"
+confirm_delete() {
+    local prompt="$1"
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+        return 1
+    fi
+    if command -v gum >/dev/null 2>&1; then
+        gum confirm --default=false "$prompt"
+    else
+        local answer=""
+        read -r -p "$prompt [y/N] " answer || return 1
+        [[ "$answer" =~ ^[Yy]$ ]]
+    fi
+}
 
-if [ ! -d "${SOURCE_DIR}" ]; then
-    error "Source directory not found: ${SOURCE_DIR}"
-    exit 1
+main() {
+    if [ -z "${DESKDIR:-}" ]; then
+        error "DESKDIR is not set"
+        exit 1
+    fi
+    if [ -z "${GDRIVEDIR:-}" ]; then
+        error "GDRIVEDIR is not set"
+        exit 1
+    fi
+
+    local source_dir="${DESKDIR}/MPC"
+    local dest_dir="${GDRIVEDIR}/Dokumente/Zipped_PW"
+    local archive_name="MPC.7z"
+
+    if [ ! -d "${source_dir}" ]; then
+        error "Source directory not found: ${source_dir}"
+        exit 1
+    fi
+
+    mkdir -p "${dest_dir}"
+
+    cd "${DESKDIR}"
+    pwcompress -c 0 MPC
+
+    /bin/mv -f "${DESKDIR}/${archive_name}" "${dest_dir}/${archive_name}"
+    success "Moved ${archive_name} to ${dest_dir}"
+
+    if confirm_delete "Delete original ${source_dir}?"; then
+        /bin/rm -rf "${source_dir}"
+        success "Deleted ${source_dir}"
+    fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
 fi
-
-mkdir -p "${DEST_DIR}"
-
-cd "${DESKDIR}"
-pwcompress -c 0 MPC
-
-mv -f "${DESKDIR}/${ARCHIVE_NAME}" "${DEST_DIR}/${ARCHIVE_NAME}"
-success "Moved ${ARCHIVE_NAME} to ${DEST_DIR}"
