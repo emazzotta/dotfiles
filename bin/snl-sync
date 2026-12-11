@@ -6,14 +6,19 @@ import asyncio
 import base64
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from dataclasses import dataclass, field
 from enum import Enum
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable, Final, Iterator, Optional, Protocol
 
@@ -41,14 +46,32 @@ DEFAULT_DEST: Final = Path(os.environ.get("DESKDIR", str(Path.home() / "Desktop"
 DEFAULT_STATE: Final = Path.home() / ".local" / "state" / "snl-sync" / "done.json"
 DEFAULT_QUALITY: Final = "flac"
 DEFAULT_REPLY_TIMEOUT_SECONDS: Final = 60.0
-SPOTIFY_VARS: Final = ("SPOTIPY_CLIENT_ID", "SPOTIPY_CLIENT_SECRET", "SPOTIFY_REFRESH_TOKEN")
+SPOTIFY_APP_VARS: Final = ("SPOTIPY_CLIENT_ID", "SPOTIPY_CLIENT_SECRET")
+SPOTIFY_REFRESH_TOKEN_VAR: Final = "SPOTIFY_REFRESH_TOKEN"
+SPOTIFY_REDIRECT_URI_VAR: Final = "SPOTIPY_REDIRECT_URI"
+SPOTIFY_VARS: Final = SPOTIFY_APP_VARS + (SPOTIFY_REFRESH_TOKEN_VAR,)
+SPOTIFY_LOGIN_VARS: Final = SPOTIFY_APP_VARS + (SPOTIFY_REDIRECT_URI_VAR,)
 TELEGRAM_APP_VARS: Final = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH")
 TELEGRAM_SESSION_VAR: Final = "TELEGRAM_SESSION"
 TELEGRAM_BOT_VAR: Final = "TELEGRAM_MUSIC_BOT"
 TELEGRAM_VARS: Final = TELEGRAM_APP_VARS + (TELEGRAM_SESSION_VAR, TELEGRAM_BOT_VAR)
 SPOTIFY_TRACK_URL: Final = "https://open.spotify.com/track/{id}"
 SPOTIFY_TRACK_URI: Final = "spotify:track:{id}"
+SPOTIFY_AUTHORIZE_URL: Final = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL: Final = "https://accounts.spotify.com/api/token"
+SPOTIFY_SCOPES: Final = "playlist-read-private playlist-modify-private playlist-modify-public"
+SPOTIFY_LOGIN_TIMEOUT_SECONDS: Final = 300.0
+OAUTH_POLL_SECONDS: Final = 1.0
+LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost"})
+OAUTH_STATE_BYTES: Final = 16
+CALLBACK_SUCCESS_HTML: Final = (
+    b"<!doctype html><title>Spotify login</title>"
+    b"<p>Spotify authorization received. You can close this tab.</p>"
+)
+CALLBACK_ERROR_HTML: Final = (
+    b"<!doctype html><title>Spotify login</title>"
+    b"<p>Spotify authorization failed. Check your terminal.</p>"
+)
 SPOTIFY_PLAYLISTS_URL: Final = "https://api.spotify.com/v1/me/playlists?limit=50"
 SPOTIFY_TRACKS_URL: Final = (
     "https://api.spotify.com/v1/playlists/{id}/tracks"
@@ -165,12 +188,129 @@ def http_json(url: str, headers: dict[str, str], data: Optional[bytes] = None,
         return json.loads(response.read())
 
 
-def mint_user_token(client_id: str, client_secret: str, refresh_token: str,
-                    http: HttpJson = http_json) -> str:
+def _spotify_error_detail(error: urllib.error.HTTPError) -> tuple[str, str]:
+    if error.fp is None:
+        return "", ""
+    try:
+        payload = json.loads(error.read().decode("utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return "", ""
+    if not isinstance(payload, dict):
+        return "", ""
+    code = str(payload.get("error") or "")
+    detail = str(payload.get("error_description") or code)
+    return code, detail
+
+
+def _spotify_token_request(client_id: str, client_secret: str, grant: dict[str, str],
+                           http: HttpJson = http_json) -> dict:
     basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-    grant = {"grant_type": "refresh_token", "refresh_token": refresh_token}
     body = urllib.parse.urlencode(grant).encode()
-    return http(SPOTIFY_TOKEN_URL, {"Authorization": f"Basic {basic}"}, body)["access_token"]
+    try:
+        return http(SPOTIFY_TOKEN_URL, {"Authorization": f"Basic {basic}"}, body)
+    except urllib.error.HTTPError as error:
+        code, detail = _spotify_error_detail(error)
+        reason = f" ({detail})" if detail else ""
+        if grant.get("grant_type") == "refresh_token" and code == "invalid_grant":
+            raise SyncError(f"Spotify token rejected{reason}, run: snl-sync --spotify-login") from None
+        raise SyncError(f"Spotify token request failed: HTTP {error.code}{reason}") from None
+
+
+def mint_user_token(client_id: str, client_secret: str, refresh_token: str,
+                    http: HttpJson = http_json,
+                    on_refresh_token: Optional[Callable[[str], None]] = None) -> str:
+    grant = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+    response = _spotify_token_request(client_id, client_secret, grant, http)
+    rotated = response.get("refresh_token")
+    if rotated and rotated != refresh_token and on_refresh_token is not None:
+        on_refresh_token(rotated)
+    return response["access_token"]
+
+
+def exchange_auth_code(client_id: str, client_secret: str, redirect_uri: str, code: str,
+                       http: HttpJson = http_json) -> str:
+    grant = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri}
+    response = _spotify_token_request(client_id, client_secret, grant, http)
+    refresh_token = response.get("refresh_token")
+    if not refresh_token:
+        raise SyncError("Spotify token response included no refresh_token")
+    return refresh_token
+
+
+def build_spotify_authorize_url(client_id: str, redirect_uri: str, state: str) -> str:
+    params = urllib.parse.urlencode({
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": redirect_uri,
+        "scope": SPOTIFY_SCOPES,
+        "state": state,
+        "show_dialog": "true",
+    })
+    return f"{SPOTIFY_AUTHORIZE_URL}?{params}"
+
+
+def parse_loopback_redirect(redirect_uri: str) -> tuple[str, int, str]:
+    parsed = urllib.parse.urlparse(redirect_uri)
+    if parsed.scheme != "http" or parsed.hostname not in LOOPBACK_HOSTS or parsed.port is None:
+        raise SyncError(
+            f"{SPOTIFY_REDIRECT_URI_VAR} must be a local http URL with a port, got: {redirect_uri!r}"
+        )
+    return parsed.hostname, parsed.port, parsed.path or "/"
+
+
+class _OAuthCallbackHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        server = self.server
+        if not isinstance(server, OAuthCallbackServer):
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != server.expected_path:
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.end_headers()
+            return
+        query = urllib.parse.parse_qs(parsed.query)
+        server.callback_query = query
+        body = CALLBACK_ERROR_HTML if "error" in query else CALLBACK_SUCCESS_HTML
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+class OAuthCallbackServer(HTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], expected_path: str) -> None:
+        self.expected_path = expected_path
+        self.callback_query: Optional[dict[str, list[str]]] = None
+        super().__init__(server_address, _OAuthCallbackHandler)
+
+
+def wait_for_oauth_callback(server: OAuthCallbackServer, expected_state: str,
+                            timeout: float = SPOTIFY_LOGIN_TIMEOUT_SECONDS) -> str:
+    deadline = time.monotonic() + timeout
+    server.timeout = OAUTH_POLL_SECONDS
+    while server.callback_query is None and time.monotonic() < deadline:
+        server.handle_request()
+    return _extract_oauth_code(server.callback_query, expected_state)
+
+
+def _extract_oauth_code(query: Optional[dict[str, list[str]]], expected_state: str) -> str:
+    if query is None:
+        raise SyncError("timed out waiting for Spotify authorization callback")
+    if "error" in query:
+        raise SyncError(f"Spotify authorization failed: {query['error'][0]}")
+    state = query.get("state", [None])[0]
+    if state is None or not secrets.compare_digest(state, expected_state):
+        raise SyncError("Spotify authorization state mismatch")
+    code = query.get("code", [None])[0]
+    if not code:
+        raise SyncError("Spotify callback included no authorization code")
+    return code
 
 
 class SpotifyClient:
@@ -336,11 +476,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Fetch new tracks of a Spotify playlist through a Telegram music bot, "
                     "write Spotify's artists and title into each file, "
                     "then offer to remove the downloaded ones from the playlist.",
-        epilog=f"Keyguard: {', '.join(SPOTIFY_VARS)}, "
+        epilog=f"Keyguard: {', '.join(SPOTIFY_VARS)}, {SPOTIFY_REDIRECT_URI_VAR}, "
                f"{', '.join(TELEGRAM_APP_VARS)} (my.telegram.org), "
                f"{TELEGRAM_BOT_VAR} (the bot's username), "
                f"{TELEGRAM_SESSION_VAR} (written by --login). "
-               "First run: snl-sync --login, then snl-sync --limit 1.",
+               "First run: snl-sync --login, snl-sync --spotify-login, then snl-sync --limit 1.",
     )
     parser.add_argument("--playlist", default=DEFAULT_PLAYLIST,
                         help="Spotify playlist name (default: %(default)s)")
@@ -364,8 +504,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="seconds to wait for each bot reply (default: %(default)s)")
     parser.add_argument("--dry-run", action="store_true",
                         help="list pending tracks, do not touch Telegram")
-    parser.add_argument("--login", action="store_true",
-                        help="log in to Telegram once and store the session in keyguard")
+    auth_group = parser.add_mutually_exclusive_group()
+    auth_group.add_argument("--login", action="store_true",
+                            help="log in to Telegram once and store the session in keyguard")
+    auth_group.add_argument("--spotify-login", action="store_true",
+                            help="log in to Spotify once and store the refresh token in keyguard")
     return parser
 
 
@@ -387,6 +530,33 @@ def login() -> int:
     store_param(TELEGRAM_SESSION_VAR, asyncio.run(_interactive_login()))
     logger.success(f"{TELEGRAM_SESSION_VAR} stored in keyguard")
     return 0
+
+
+def spotify_login() -> int:
+    load_env_via_envify(SPOTIFY_LOGIN_VARS)
+    client_id = os.environ["SPOTIPY_CLIENT_ID"]
+    client_secret = os.environ["SPOTIPY_CLIENT_SECRET"]
+    redirect_uri = os.environ[SPOTIFY_REDIRECT_URI_VAR]
+    host, port, path = parse_loopback_redirect(redirect_uri)
+    state = secrets.token_urlsafe(OAUTH_STATE_BYTES)
+    url = build_spotify_authorize_url(client_id, redirect_uri, state)
+    code = _receive_spotify_code(host, port, path, url, state)
+    tokens = [exchange_auth_code(client_id, client_secret, redirect_uri, code)]
+    mint_user_token(client_id, client_secret, tokens[0], on_refresh_token=tokens.append)
+    store_param(SPOTIFY_REFRESH_TOKEN_VAR, tokens[-1])
+    logger.success(f"{SPOTIFY_REFRESH_TOKEN_VAR} stored in keyguard")
+    return 0
+
+
+def _receive_spotify_code(host: str, port: int, path: str, url: str, state: str) -> str:
+    try:
+        server = OAuthCallbackServer((host, port), path)
+    except OSError as error:
+        raise SyncError(f"cannot listen on {host}:{port}: {error}") from None
+    with server:
+        logger.info(f"open in browser: {url}")
+        webbrowser.open(url)
+        return wait_for_oauth_callback(server, state, SPOTIFY_LOGIN_TIMEOUT_SECONDS)
 
 
 async def _interactive_login() -> str:
@@ -414,7 +584,10 @@ def _load_credentials(dry_run: bool) -> None:
 
 def sync(args: argparse.Namespace) -> int:
     _load_credentials(args.dry_run)
-    spotify = SpotifyClient(mint_user_token(*(os.environ[var] for var in SPOTIFY_VARS)))
+    spotify = SpotifyClient(mint_user_token(
+        *(os.environ[var] for var in SPOTIFY_VARS),
+        on_refresh_token=lambda token: store_param(SPOTIFY_REFRESH_TOKEN_VAR, token),
+    ))
     playlist = spotify.find_playlist(args.playlist)
     state = SyncState.load(args.state)
     tracks = spotify.fetch_tracks(playlist)
@@ -480,7 +653,11 @@ def offer_removal(spotify: SpotifyClient, playlist: Playlist, done: list[Track])
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        return login() if args.login else sync(args)
+        if args.login:
+            return login()
+        if args.spotify_login:
+            return spotify_login()
+        return sync(args)
     except SyncError as error:
         logger.error(str(error))
         return 1

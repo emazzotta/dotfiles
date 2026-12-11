@@ -1,10 +1,14 @@
 import asyncio
 import base64
+import io
 import json
 import os
 import re
 import struct
+import threading
 import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -398,6 +402,116 @@ class TestSpotify:
         assert headers["Authorization"] == "Basic " + base64.b64encode(b"id:secret").decode()
         assert data == b"grant_type=refresh_token&refresh_token=refresh"
 
+    def should_persist_a_rotated_refresh_token_when_spotify_returns_a_new_one(self, snl):
+        http = FakeHttp({snl.SPOTIFY_TOKEN_URL: {"access_token": "tok", "refresh_token": "new-ref"}})
+        stored = []
+
+        token = snl.mint_user_token("id", "secret", "old-ref", http=http, on_refresh_token=stored.append)
+
+        assert token == "tok"
+        assert stored == ["new-ref"]
+
+    def should_not_persist_when_spotify_returns_the_same_refresh_token(self, snl):
+        http = FakeHttp({snl.SPOTIFY_TOKEN_URL: {"access_token": "tok", "refresh_token": "same"}})
+        stored = []
+
+        snl.mint_user_token("id", "secret", "same", http=http, on_refresh_token=stored.append)
+
+        assert stored == []
+
+    def should_point_at_spotify_login_when_the_refresh_token_is_revoked(self, snl):
+        body = io.BytesIO(b'{"error":"invalid_grant","error_description":"Refresh token revoked"}')
+
+        def refuse(url, headers, data=None, method=None):
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, body)
+
+        with pytest.raises(snl.SyncError, match="Refresh token revoked.*snl-sync --spotify-login"):
+            snl.mint_user_token("id", "secret", "revoked", http=refuse)
+
+    def should_not_suggest_spotify_login_when_client_credentials_are_invalid(self, snl):
+        body = io.BytesIO(b'{"error":"invalid_client","error_description":"Invalid client"}')
+
+        def refuse(url, headers, data=None, method=None):
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, body)
+
+        with pytest.raises(snl.SyncError, match="HTTP 400 \\(Invalid client\\)") as exc_info:
+            snl.mint_user_token("bad", "bad", "tok", http=refuse)
+        assert "--spotify-login" not in str(exc_info.value)
+
+    def should_fail_cleanly_on_non_json_spotify_token_errors(self, snl):
+        def refuse(url, headers, data=None, method=None):
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+
+        with pytest.raises(snl.SyncError, match="HTTP 503"):
+            snl.mint_user_token("id", "secret", "tok", http=refuse)
+
+    def should_build_the_spotify_authorize_url_with_playlist_scopes(self, snl):
+        url = snl.build_spotify_authorize_url("cid", "http://127.0.0.1:15298/callback.php", "st123")
+
+        parsed = urllib.parse.urlparse(url)
+        query = urllib.parse.parse_qs(parsed.query)
+        assert f"{parsed.scheme}://{parsed.netloc}{parsed.path}" == snl.SPOTIFY_AUTHORIZE_URL
+        assert query["client_id"] == ["cid"]
+        assert query["response_type"] == ["code"]
+        assert query["redirect_uri"] == ["http://127.0.0.1:15298/callback.php"]
+        assert query["state"] == ["st123"]
+        assert set(query["scope"][0].split()) == {
+            "playlist-read-private", "playlist-modify-private", "playlist-modify-public",
+        }
+
+    def should_exchange_an_auth_code_for_a_refresh_token(self, snl):
+        http = FakeHttp({snl.SPOTIFY_TOKEN_URL: {"access_token": "acc", "refresh_token": "ref"}})
+
+        refresh = snl.exchange_auth_code("cid", "sec", "http://127.0.0.1:15298/callback.php", "c1", http=http)
+
+        _, headers, data, _ = http.calls[0]
+        assert refresh == "ref"
+        assert headers["Authorization"] == "Basic " + base64.b64encode(b"cid:sec").decode()
+        assert urllib.parse.parse_qs(data.decode()) == {
+            "grant_type": ["authorization_code"],
+            "code": ["c1"],
+            "redirect_uri": ["http://127.0.0.1:15298/callback.php"],
+        }
+
+    def should_capture_the_oauth_callback_ignoring_unrelated_paths(self, snl):
+        with snl.OAuthCallbackServer(("127.0.0.1", 0), "/callback.php") as server:
+            port = server.server_address[1]
+
+            def send_requests():
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.ico", timeout=2)
+                except urllib.error.HTTPError:
+                    pass
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/callback.php?code=auth-code&state=st1", timeout=2
+                ) as response:
+                    assert response.status == 200
+
+            worker = threading.Thread(target=send_requests, daemon=True)
+            worker.start()
+            code = snl.wait_for_oauth_callback(server, "st1", timeout=5.0)
+            worker.join(timeout=2)
+
+        assert code == "auth-code"
+
+    def should_reject_an_oauth_callback_with_a_mismatched_state(self, snl):
+        with snl.OAuthCallbackServer(("127.0.0.1", 0), "/callback.php") as server:
+            port = server.server_address[1]
+            worker = threading.Thread(
+                target=lambda: urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/callback.php?code=auth-code&state=wrong", timeout=2
+                ).read(),
+                daemon=True,
+            )
+            worker.start()
+            with pytest.raises(snl.SyncError, match="state mismatch"):
+                snl.wait_for_oauth_callback(server, "expected", timeout=5.0)
+            worker.join(timeout=2)
+
+    def should_reject_a_non_loopback_spotify_redirect_uri(self, snl):
+        with pytest.raises(snl.SyncError, match="SPOTIPY_REDIRECT_URI"):
+            snl.parse_loopback_redirect("https://example.com/callback")
+
     def should_page_through_all_tracks_skipping_unusable_items(self, snl):
         first = snl.SPOTIFY_TRACKS_URL.format(id="p1")
         http = FakeHttp({
@@ -743,7 +857,35 @@ class TestCli:
         assert FakeTelegramClient.started == [(123, "x")]
         assert cli.loaded == [cli.snl.TELEGRAM_APP_VARS]
 
-    @pytest.mark.parametrize("args", [("--dry-run",), (), ("--login",)], ids=["dry-run", "sync", "login"])
+    def should_store_a_verified_refresh_token_after_spotify_login(self, cli, monkeypatch):
+        stored = []
+        opened = []
+        verified = []
+        monkeypatch.setenv("SPOTIPY_REDIRECT_URI", "http://127.0.0.1:0/callback.php")
+        monkeypatch.setattr(cli.snl, "store_param", lambda key, value: stored.append((key, value)))
+        monkeypatch.setattr(cli.snl.webbrowser, "open", lambda url: opened.append(url) or True)
+        monkeypatch.setattr(cli.snl, "wait_for_oauth_callback", lambda server, state, timeout: "code-123")
+        monkeypatch.setattr(
+            cli.snl, "exchange_auth_code",
+            lambda cid, sec, uri, code: "fresh-refresh" if (cid, sec, code) == ("x", "x", "code-123") else "",
+        )
+        monkeypatch.setattr(
+            cli.snl, "mint_user_token",
+            lambda cid, sec, refresh, **kwargs: verified.append((cid, sec, refresh)) or "access-tok",
+        )
+
+        code = cli.run("--spotify-login")
+
+        assert code == 0
+        assert cli.loaded == [cli.snl.SPOTIFY_LOGIN_VARS]
+        assert len(opened) == 1 and opened[0].startswith(cli.snl.SPOTIFY_AUTHORIZE_URL)
+        assert verified == [("x", "x", "fresh-refresh")]
+        assert stored == [("SPOTIFY_REFRESH_TOKEN", "fresh-refresh")]
+
+    @pytest.mark.parametrize(
+        "args", [("--dry-run",), (), ("--login",), ("--spotify-login",)],
+        ids=["dry-run", "sync", "login", "spotify-login"],
+    )
     def should_exit_one_with_the_envify_message_when_the_credentials_do_not_load(
         self, cli, monkeypatch, capsys, args
     ):
