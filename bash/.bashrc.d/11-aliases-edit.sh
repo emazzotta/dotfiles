@@ -10,6 +10,7 @@ alias zep='vi $HOME/.zpreztorc'
 alias aco='vi "$DOTFILESPATH/autocomplete/custom_autocomplete"'
 alias bf='vi $DOTFILESPATH/brew/Brewfile'
 alias evscode="vi ${DOTFILESPATH}/vscode/settings.json"
+alias ewt='vi $HOME/.config/web-terminal/environment'
 alias ke='vi $HOME/.config/karabiner/karabiner.json'
 alias st='vi $DOTFILESPATH/setup'
 alias etm='vi $HOME/.tmux.conf.local'
