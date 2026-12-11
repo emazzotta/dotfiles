@@ -94,6 +94,12 @@ class SyncError(Exception):
     pass
 
 
+class SpotifyAuthError(SyncError):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"{reason}, run: snl-sync --spotify-login")
+
+
 class FetchError(Exception):
     pass
 
@@ -212,13 +218,15 @@ def _spotify_token_request(client_id: str, client_secret: str, grant: dict[str, 
         code, detail = _spotify_error_detail(error)
         reason = f" ({detail})" if detail else ""
         if grant.get("grant_type") == "refresh_token" and code == "invalid_grant":
-            raise SyncError(f"Spotify token rejected{reason}, run: snl-sync --spotify-login") from None
+            raise SpotifyAuthError(f"Spotify token rejected{reason}") from None
         raise SyncError(f"Spotify token request failed: HTTP {error.code}{reason}") from None
 
 
 def mint_user_token(client_id: str, client_secret: str, refresh_token: str,
                     http: HttpJson = http_json,
                     on_refresh_token: Optional[Callable[[str], None]] = None) -> str:
+    if not refresh_token:
+        raise SpotifyAuthError("Spotify refresh token is empty")
     grant = {"grant_type": "refresh_token", "refresh_token": refresh_token}
     response = _spotify_token_request(client_id, client_secret, grant, http)
     rotated = response.get("refresh_token")
@@ -532,8 +540,7 @@ def login() -> int:
     return 0
 
 
-def spotify_login() -> int:
-    load_env_via_envify(SPOTIFY_LOGIN_VARS)
+def _authenticate_spotify() -> str:
     client_id = os.environ["SPOTIPY_CLIENT_ID"]
     client_secret = os.environ["SPOTIPY_CLIENT_SECRET"]
     redirect_uri = os.environ[SPOTIFY_REDIRECT_URI_VAR]
@@ -542,10 +549,32 @@ def spotify_login() -> int:
     url = build_spotify_authorize_url(client_id, redirect_uri, state)
     code = _receive_spotify_code(host, port, path, url, state)
     tokens = [exchange_auth_code(client_id, client_secret, redirect_uri, code)]
-    mint_user_token(client_id, client_secret, tokens[0], on_refresh_token=tokens.append)
+    access_token = mint_user_token(client_id, client_secret, tokens[0], on_refresh_token=tokens.append)
     store_param(SPOTIFY_REFRESH_TOKEN_VAR, tokens[-1])
+    os.environ[SPOTIFY_REFRESH_TOKEN_VAR] = tokens[-1]
     logger.success(f"{SPOTIFY_REFRESH_TOKEN_VAR} stored in keyguard")
+    return access_token
+
+
+def spotify_login() -> int:
+    load_env_via_envify(SPOTIFY_LOGIN_VARS)
+    _authenticate_spotify()
     return 0
+
+
+def _mint_or_login_spotify() -> str:
+    try:
+        return mint_user_token(
+            *(os.environ[var] for var in SPOTIFY_VARS),
+            on_refresh_token=lambda token: store_param(SPOTIFY_REFRESH_TOKEN_VAR, token),
+        )
+    except SpotifyAuthError as error:
+        if not is_interactive():
+            raise
+        logger.warn(f"{error.reason}; starting Spotify login")
+        if not os.environ.get(SPOTIFY_REDIRECT_URI_VAR):
+            load_env_via_envify((SPOTIFY_REDIRECT_URI_VAR,))
+        return _authenticate_spotify()
 
 
 def _receive_spotify_code(host: str, port: int, path: str, url: str, state: str) -> str:
@@ -584,10 +613,7 @@ def _load_credentials(dry_run: bool) -> None:
 
 def sync(args: argparse.Namespace) -> int:
     _load_credentials(args.dry_run)
-    spotify = SpotifyClient(mint_user_token(
-        *(os.environ[var] for var in SPOTIFY_VARS),
-        on_refresh_token=lambda token: store_param(SPOTIFY_REFRESH_TOKEN_VAR, token),
-    ))
+    spotify = SpotifyClient(_mint_or_login_spotify())
     playlist = spotify.find_playlist(args.playlist)
     state = SyncState.load(args.state)
     tracks = spotify.fetch_tracks(playlist)
@@ -604,12 +630,24 @@ def sync(args: argparse.Namespace) -> int:
     return code
 
 
+async def _ensure_telegram_authorized(client: Any) -> None:
+    if await client.is_user_authorized():
+        return
+    if not is_interactive():
+        raise SyncError("Telegram session rejected, run: snl-sync --login")
+    logger.warn("Telegram session rejected; starting Telegram login")
+    await client.start()
+    session = client.session.save()
+    store_param(TELEGRAM_SESSION_VAR, session)
+    os.environ[TELEGRAM_SESSION_VAR] = session
+    logger.success(f"{TELEGRAM_SESSION_VAR} stored in keyguard")
+
+
 async def download(pending: list[Track], args: argparse.Namespace, state: SyncState) -> SyncReport:
     client = _telegram_client(StringSession(os.environ[TELEGRAM_SESSION_VAR]))
     await client.connect()
     try:
-        if not await client.is_user_authorized():
-            raise SyncError("Telegram session rejected, run: snl-sync --login")
+        await _ensure_telegram_authorized(client)
         bot = await _resolve_bot(client)
         return await run_sync(
             pending, lambda: client.conversation(bot, timeout=args.reply_timeout), args.dest,
@@ -632,8 +670,12 @@ def summarise(report: SyncReport) -> int:
     return 1 if report.failed else 0
 
 
+def is_interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def can_prompt() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty() and shutil.which("gum") is not None
+    return is_interactive() and shutil.which("gum") is not None
 
 
 def confirm(question: str) -> bool:

@@ -581,6 +581,7 @@ class FakeSpotify:
 class FakeTelegramClient:
     scripts = []
     started = []
+    authorized = True
 
     def __init__(self, session, api_id, api_hash):
         self.session = SimpleNamespace(save=lambda: "SESSION-STRING")
@@ -601,7 +602,7 @@ class FakeTelegramClient:
         pass
 
     async def is_user_authorized(self):
-        return True
+        return self.authorized
 
     async def disconnect(self):
         pass
@@ -633,6 +634,8 @@ def cli(snl, tmp_path, monkeypatch):
     monkeypatch.setattr(FakeSpotify, "removed", [])
     monkeypatch.setattr(FakeTelegramClient, "scripts", [])
     monkeypatch.setattr(FakeTelegramClient, "started", [])
+    monkeypatch.setattr(FakeTelegramClient, "authorized", True)
+    monkeypatch.setattr(snl, "is_interactive", lambda: False)
     monkeypatch.setattr(snl, "can_prompt", lambda: False)
     questions = []
     state = tmp_path / "state.json"
@@ -881,6 +884,92 @@ class TestCli:
         assert len(opened) == 1 and opened[0].startswith(cli.snl.SPOTIFY_AUTHORIZE_URL)
         assert verified == [("x", "x", "fresh-refresh")]
         assert stored == [("SPOTIFY_REFRESH_TOKEN", "fresh-refresh")]
+
+    def should_auto_login_to_spotify_and_continue_when_interactive_and_token_is_revoked(
+        self, cli, monkeypatch, capsys
+    ):
+        stored = []
+        monkeypatch.setattr(cli.snl, "is_interactive", lambda: True)
+        monkeypatch.delenv("SPOTIPY_REDIRECT_URI", raising=False)
+        monkeypatch.setattr(
+            cli.snl, "load_env_via_shell",
+            lambda keys: cli.loaded.append(keys)
+            or (monkeypatch.setenv("SPOTIPY_REDIRECT_URI", "http://127.0.0.1:0/callback.php")
+                if "SPOTIPY_REDIRECT_URI" in keys else None),
+        )
+        monkeypatch.setattr(cli.snl, "store_param", lambda key, value: stored.append((key, value)))
+        monkeypatch.setattr(cli.snl.webbrowser, "open", lambda url: True)
+        monkeypatch.setattr(cli.snl, "wait_for_oauth_callback", lambda server, state, timeout: "code-123")
+        monkeypatch.setattr(cli.snl, "exchange_auth_code", lambda *args: "fresh-refresh")
+
+        def mint(cid, sec, refresh, **kwargs):
+            if refresh == "x":
+                raise cli.snl.SpotifyAuthError("Spotify token rejected (Refresh token revoked)")
+            return "fresh-access"
+
+        monkeypatch.setattr(cli.snl, "mint_user_token", mint)
+
+        code = cli.run("--dry-run")
+
+        out = capsys.readouterr().out
+        assert code == 0
+        assert cli.loaded == [cli.snl.SPOTIFY_VARS, (cli.snl.SPOTIFY_REDIRECT_URI_VAR,)]
+        assert stored == [("SPOTIFY_REFRESH_TOKEN", "fresh-refresh")]
+        assert "A, B - Song 0" in out
+
+    def should_not_auto_login_to_spotify_when_non_interactive(self, cli, monkeypatch, capsys):
+        monkeypatch.setattr(
+            cli.snl, "mint_user_token",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                cli.snl.SpotifyAuthError("Spotify token rejected (Refresh token revoked)")
+            ),
+        )
+        monkeypatch.setattr(cli.snl, "_authenticate_spotify", lambda: pytest.fail("must not auto-login"))
+
+        code = cli.run("--dry-run")
+
+        assert code == 1
+        assert "snl-sync --spotify-login" in capsys.readouterr().err
+
+    def should_not_auto_login_to_spotify_on_non_auth_token_error(self, cli, monkeypatch, capsys):
+        monkeypatch.setattr(cli.snl, "is_interactive", lambda: True)
+        monkeypatch.setattr(
+            cli.snl, "mint_user_token",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                cli.snl.SyncError("Spotify token request failed: HTTP 400 (Invalid client)")
+            ),
+        )
+        monkeypatch.setattr(cli.snl, "_authenticate_spotify", lambda: pytest.fail("must not auto-login"))
+
+        code = cli.run("--dry-run")
+
+        assert code == 1
+        assert "Invalid client" in capsys.readouterr().err
+
+    def should_auto_login_to_telegram_and_continue_when_interactive_and_session_is_rejected(
+        self, cli, monkeypatch
+    ):
+        stored = []
+        monkeypatch.setattr(cli.snl, "is_interactive", lambda: True)
+        monkeypatch.setattr(FakeTelegramClient, "authorized", False)
+        monkeypatch.setattr(cli.snl, "store_param", lambda key, value: stored.append((key, value)))
+        FakeTelegramClient.scripts.extend([[audio_reply("t0.mp3")], [audio_reply("t1.mp3")]])
+
+        code = cli.run("--delay", "0")
+
+        assert code == 0
+        assert FakeTelegramClient.started == [(123, "x")]
+        assert stored == [("TELEGRAM_SESSION", "SESSION-STRING")]
+        assert sorted(p.name for p in cli.dest.iterdir()) == ["t0.mp3", "t1.mp3"]
+
+    def should_not_auto_login_to_telegram_when_non_interactive(self, cli, monkeypatch, capsys):
+        monkeypatch.setattr(FakeTelegramClient, "authorized", False)
+
+        code = cli.run("--delay", "0")
+
+        assert code == 1
+        assert FakeTelegramClient.started == []
+        assert "snl-sync --login" in capsys.readouterr().err
 
     @pytest.mark.parametrize(
         "args", [("--dry-run",), (), ("--login",), ("--spotify-login",)],
