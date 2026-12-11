@@ -1,5 +1,5 @@
-cask "mixed-in-key" do
-  version "10.3.1.5057"
+cask "mixed-in-key@10" do
+  version "10.3.3.6836"
   sha256 :no_check
 
   url "https://builds.mixedinkey.com/download/43/release/latest?key=public"

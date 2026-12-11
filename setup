@@ -29,6 +29,20 @@ run_command_if_file_exists() {
     "$@"
 }
 
+install_local_cask() {
+    local cask_file="$1"
+    [[ -e "$cask_file" ]] || return 0
+    local cask_name tap_repo
+    cask_name="$(basename "$cask_file" .rb)"
+    tap_repo="$(brew --repo local/casks)"
+    if [[ ! -d "$tap_repo" ]]; then
+        brew tap-new --no-git local/casks
+    fi
+    mkdir -p "$tap_repo/Casks"
+    /bin/cp "$cask_file" "$tap_repo/Casks/$cask_name.rb"
+    brew install --cask "local/casks/$cask_name"
+}
+
 OS="$(uname -s)"
 IS_MAC=false
 [[ "$OS" == "Darwin" ]] && IS_MAC=true
@@ -47,7 +61,7 @@ if $IS_MAC; then
   brew install stow raycast iterm2 arc karabiner-elements visual-studio-code
 
   run_command_if_file_exists "./brew/Brewfile" brew bundle --file=./brew/Brewfile
-  run_command_if_file_exists "./brew/mixed-in-key.rb" brew install --cask ./brew/mixed-in-key.rb
+  install_local_cask "./brew/mixed-in-key@10.rb"
   run_command_if_file_exists "/Applications/KeeWeb.app" sudo chown -R root /Applications/KeeWeb.app
   if [[ ! -f "$HOME/.ssh/id_rsa.pub" && -e "$HOME/.ssh/id_rsa" ]]; then
     ssh-keygen -y -f "$HOME/.ssh/id_rsa" > "$HOME/.ssh/id_rsa.pub"
