@@ -1,39 +1,263 @@
-#!/bin/bash
+#!/usr/bin/env python3
+from __future__ import annotations
 
-set -e
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
 
-source "$(dirname "$0")/shelllog.sh"
+import scriptlog as logger
 
-log "Starting video merge script..."
+DEFAULT_OUTPUT: Final = "merged.mp4"
+OUTPUT_SUFFIX: Final = "merged.mp4"
+MIN_BASE_LENGTH: Final = 2
+MIN_DIFF_BASE_LENGTH: Final = 4
+MIN_SINGLE_TOKEN_RATIO: Final = 0.4
+TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*|\d+")
+ROMAN_PATTERN: Final[re.Pattern[str]] = re.compile(r"^(?:i{1,3}|iv|vi{0,3}|ix|x{1,3})$")
+PART_WORDS: Final[frozenset[str]] = frozenset({
+    "part", "pt", "parte", "teil", "ep", "episode", "cd", "disc", "disk",
+    "vol", "volume", "scene", "sc", "chapter", "ch", "no", "nr", "act",
+    "segment", "seg", "section", "sec", "track", "tr",
+})
+GLUED_PART_LETTERS: Final[frozenset[str]] = frozenset({"p", "e"})
+ALL_PART_MARKERS: Final[frozenset[str]] = PART_WORDS | GLUED_PART_LETTERS
+OF_WORDS: Final[frozenset[str]] = frozenset({"of", "von", "di"})
+BRACKET_PAIRS: Final[dict[str, str]] = {"(": ")", "[": "]"}
+SEPARATORS: Final[tuple[str, ...]] = (" ", "_", "-", ".")
 
-show_help() {
-    log "Usage: $(basename "$0") <video files...>"
-    log "Concatenate multiple video files into a single MP4 file named 'merged.mp4'."
-    log
-    log "Example: $(basename "$0") video1.mp4 video2.mp4"
-}
 
-if [ $# -eq 0 ] || [[ "$1" == "-h" ]]; then
-    show_help
-    exit 1
-fi
+@dataclass(frozen=True)
+class Token:
+    text: str
+    start: int
+    end: int
 
-TEMP_FILE="$(mktemp)"
-for video in "$@"; do
-    if [ ! -f "$video" ]; then
-        error "File '$video' not found."
-        rm -f "$TEMP_FILE"
-        exit 1
-    fi
-    case "$video" in
-        /*) video_path="$video" ;;
-        *) video_path="$(pwd -P)/$video" ;;
-    esac
-    printf "file '%s'\n" "$(printf '%s' "$video_path" | sed "s/'/'\\\\''/g")" >> "$TEMP_FILE"
-done
+    @property
+    def folded(self) -> str:
+        return self.text.casefold()
 
-ffmpeg -f concat -safe 0 -i "$TEMP_FILE" -c copy merged.mp4
-success "Videos have been merged into 'merged.mp4'."
+    @property
+    def is_digits(self) -> bool:
+        return self.text.isdigit()
 
-rm -f "$TEMP_FILE"
 
+def tokenize(stem: str) -> list[Token]:
+    return [Token(m.group(0), m.start(), m.end()) for m in TOKEN_PATTERN.finditer(stem)]
+
+
+def _is_index_token(token: Token) -> bool:
+    if token.is_digits:
+        return True
+    if len(token.text) == 1 and token.text.isalpha():
+        return True
+    return ROMAN_PATTERN.match(token.folded) is not None
+
+
+def _is_sequence_tokens(tokens: list[Token]) -> bool:
+    if not tokens:
+        return True
+    rest = tokens
+    if len(rest) >= 2 and rest[0].folded in ALL_PART_MARKERS:
+        rest = rest[1:]
+    if len(rest) == 1:
+        return _is_index_token(rest[0])
+    if len(rest) == 3:
+        return _is_index_token(rest[0]) and rest[1].folded in OF_WORDS and rest[2].is_digits
+    return False
+
+
+def _is_trailing_part_marker(tokenized: list[list[Token]], index: int) -> bool:
+    if not all(len(tokens) > index + 1 for tokens in tokenized):
+        return False
+    word = tokenized[0][index].folded
+    if word in PART_WORDS:
+        return True
+    if word in GLUED_PART_LETTERS:
+        return all(
+            tokens[index].end == tokens[index + 1].start and tokens[index + 1].is_digits
+            for tokens in tokenized
+        )
+    return False
+
+
+def _balance_brackets(base: str, rest: str) -> str:
+    stack: list[str] = []
+    for ch in base:
+        if ch in BRACKET_PAIRS:
+            stack.append(BRACKET_PAIRS[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+    while stack and stack[-1] in rest:
+        closing = stack.pop()
+        base += closing
+        rest = rest.split(closing, 1)[1]
+    return base
+
+
+def _common_prefix_length(token_lists: list[list[Token]]) -> int:
+    shortest = min(len(tokens) for tokens in token_lists)
+    common = 0
+    while common < shortest and len({tokens[common].folded for tokens in token_lists}) == 1:
+        common += 1
+    return common
+
+
+def _common_suffix_length(token_lists: list[list[Token]]) -> int:
+    shortest = min(len(tokens) for tokens in token_lists)
+    common = 0
+    while common < shortest and len({tokens[-1 - common].folded for tokens in token_lists}) == 1:
+        common += 1
+    return common
+
+
+def _strip_common_suffix_tokens(token_lists: list[list[Token]]) -> list[list[Token]]:
+    common = _common_suffix_length(token_lists)
+    if common == 0:
+        return token_lists
+    return [tokens[:-common] for tokens in token_lists]
+
+
+def _is_meaningful_base(
+    base: str,
+    base_tokens: list[Token],
+    remainders: list[list[Token]],
+    stems: list[str],
+    stripped_part_marker: bool,
+) -> bool:
+    if len(base) < MIN_BASE_LENGTH:
+        return False
+    core_diffs = _strip_common_suffix_tokens(remainders)
+    if stripped_part_marker or all(_is_sequence_tokens(diff) for diff in core_diffs):
+        return True
+    if len(base_tokens) >= 2:
+        return len(base) >= MIN_DIFF_BASE_LENGTH
+    if base_tokens[0].is_digits:
+        return False
+    min_stem_len = min(len(stem) for stem in stems)
+    return len(base) >= MIN_DIFF_BASE_LENGTH and (len(base) / min_stem_len) >= MIN_SINGLE_TOKEN_RATIO
+
+
+def _find_prefix_base(stems: list[str], tokenized: list[list[Token]]) -> str | None:
+    common = _common_prefix_length(tokenized)
+    stripped_part_marker = False
+    while common > 0 and _is_trailing_part_marker(tokenized, common - 1):
+        common -= 1
+        stripped_part_marker = True
+    if common == 0:
+        return None
+
+    last_tok = tokenized[0][common - 1]
+    base = _balance_brackets(stems[0][:last_tok.end], stems[0][last_tok.end:])
+    remainders = [tokens[common:] for tokens in tokenized]
+    if not _is_meaningful_base(base, tokenized[0][:common], remainders, stems, stripped_part_marker):
+        return None
+    return base
+
+
+def _find_suffix_base(stems: list[str], tokenized: list[list[Token]]) -> str | None:
+    common = _common_suffix_length(tokenized)
+    if common == 0:
+        return None
+
+    leading = [tokens[:-common] for tokens in tokenized]
+    if not all(_is_sequence_tokens(rem) for rem in leading):
+        return None
+
+    start = tokenized[0][-common].start
+    if start > 0 and stems[0][start - 1] in BRACKET_PAIRS:
+        closing = BRACKET_PAIRS[stems[0][start - 1]]
+        if closing in stems[0][start:]:
+            start -= 1
+    base = stems[0][start:].strip()
+    if len(base) < MIN_BASE_LENGTH:
+        return None
+    return base
+
+
+def _choose_separator(base: str, stems: list[str]) -> str:
+    if stems and stems[0].startswith(base) and len(stems[0]) > len(base):
+        after = stems[0][len(base)]
+        if after in SEPARATORS:
+            return after
+    for source in (base, *stems):
+        for sep in SEPARATORS:
+            if sep in source:
+                return sep
+    return "_"
+
+
+def determine_output_name(videos: list[Path]) -> str:
+    if not videos:
+        return DEFAULT_OUTPUT
+    stems = [video.stem for video in videos]
+    tokenized = [tokenize(stem) for stem in stems]
+    base = _find_prefix_base(stems, tokenized) or _find_suffix_base(stems, tokenized)
+    if not base:
+        return DEFAULT_OUTPUT
+    sep = _choose_separator(base, stems)
+    return f"{base}{sep}{OUTPUT_SUFFIX}"
+
+
+def format_concat_line(video: Path) -> str:
+    escaped = str(video.resolve()).replace("'", "'\\''")
+    return f"file '{escaped}'"
+
+
+def validate_inputs(videos: list[Path]) -> None:
+    for video in videos:
+        if not video.is_file():
+            logger.error(f"File '{video}' not found.")
+            sys.exit(1)
+
+
+def merge_videos(videos: list[Path], output: Path) -> int:
+    resolved_inputs = {video.resolve() for video in videos}
+    if output.resolve() in resolved_inputs:
+        logger.error(f"Output '{output}' matches an input file; aborting to avoid clobbering.")
+        return 1
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
+        temp_path = Path(handle.name)
+        for video in videos:
+            handle.write(f"{format_concat_line(video)}\n")
+
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_path), "-c", "copy", str(output)],
+            check=False,
+        )
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+    return result.returncode
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Concatenate multiple video files into a single MP4 file. "
+            "Uses the shared title base when inputs have similar names, otherwise 'merged.mp4'."
+        )
+    )
+    parser.add_argument("videos", nargs="+", type=Path, help="Video files to concatenate in order")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    validate_inputs(args.videos)
+    output = Path(determine_output_name(args.videos))
+    logger.info(f"Merging {len(args.videos)} video(s) into '{output}'...")
+    returncode = merge_videos(args.videos, output)
+    if returncode != 0:
+        sys.exit(returncode)
+    logger.success(f"Videos have been merged into '{output}'.")
+
+
+if __name__ == "__main__":
+    main()
