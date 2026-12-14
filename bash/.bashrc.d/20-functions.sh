@@ -207,3 +207,27 @@ webterminalupdate() {
     fi
     "$repo/deploy/macos/install.sh" update
 }
+
+_open_in_default_browser() {
+    local url="$1"
+    local plist="$HOME/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+    local bundle_id=""
+    if [ -r "$plist" ]; then
+        bundle_id=$(python3 - "$plist" <<'PY' 2>/dev/null
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    handlers = plistlib.load(f).get("LSHandlers", [])
+for scheme in ("https", "http"):
+    for h in handlers:
+        if h.get("LSHandlerURLScheme") == scheme and h.get("LSHandlerRoleAll"):
+            print(h["LSHandlerRoleAll"])
+            sys.exit(0)
+PY
+        )
+    fi
+    if [ -n "$bundle_id" ]; then
+        open -b "$bundle_id" "$url"
+    else
+        open "$url"
+    fi
+}

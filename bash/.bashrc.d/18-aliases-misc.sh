@@ -91,7 +91,7 @@ alias pwz='source envify PASSWORD_ZIPS && echo -ne "$PASSWORD_ZIPS" | pbcopy'
 
 ### UPDATES ###
 alias macsoftwareupdate='softwareupdate -i -a'
-alias pvdup='(cd "$PRIVATE_PROJECTS/plexius-video-downloader" && git pull && bun run build)'
+alias pvdup='(cd "$PRIVATE_PROJECTS/plexius-video-downloader" && git pull && bun run build) && _open_in_default_browser "chrome://extensions"'
 if [ "$DOTFILES_OS" = "macos" ]; then
     alias update='macsoftwareupdate;bup;npm install -g npm;sdkmanupdate;vimpluginupdate'
 else

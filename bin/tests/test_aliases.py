@@ -1,4 +1,5 @@
 import os
+import plistlib
 import shlex
 import shutil
 import stat
@@ -170,19 +171,34 @@ class TestPing:
 
 
 class TestPvdup:
-    def should_pull_and_build_plexius_video_downloader_without_changing_cwd(
+    def should_pull_build_and_open_extensions_in_default_browser_without_changing_cwd(
             self, run_alias, mock_bin, tmp_path):
         repo = tmp_path / "private" / "plexius-video-downloader"
         repo.mkdir(parents=True)
+        plist_path = (
+            tmp_path
+            / "Library"
+            / "Preferences"
+            / "com.apple.LaunchServices"
+            / "com.apple.launchservices.secure.plist"
+        )
+        plist_path.parent.mkdir(parents=True)
+        with plist_path.open("wb") as handle:
+            plistlib.dump(
+                {"LSHandlers": [{"LSHandlerURLScheme": "https", "LSHandlerRoleAll": "company.thebrowser.dia"}]},
+                handle,
+                fmt=plistlib.FMT_BINARY,
+            )
         log = tmp_path / "calls.log"
         add_mock(mock_bin, "git", f'printf "git %s @ %s\\n" "$*" "$PWD" >> "{log}"')
         add_mock(mock_bin, "bun", f'printf "bun %s @ %s\\n" "$*" "$PWD" >> "{log}"')
+        add_mock(mock_bin, "open", f'printf "open %s\\n" "$*" >> "{log}"')
 
         result = run_alias(
             "18-aliases-misc.sh",
-            "pvdup\npwd",
+            f'source "{ALIAS_DIR / "20-functions.sh"}"\npvdup\npwd',
             cwd=tmp_path,
-            env_extra={"PRIVATE_PROJECTS": str(tmp_path / "private")},
+            env_extra={"HOME": str(tmp_path), "PRIVATE_PROJECTS": str(tmp_path / "private")},
             path=f"{mock_bin}:{SYSTEM_PATH}",
         )
 
@@ -191,4 +207,25 @@ class TestPvdup:
         assert log.read_text().splitlines() == [
             f"git pull @ {repo.resolve()}",
             f"bun run build @ {repo.resolve()}",
+            "open -b company.thebrowser.dia chrome://extensions",
         ]
+
+    def should_fall_back_to_plain_open_when_launch_services_plist_is_missing(
+            self, run_alias, mock_bin, tmp_path):
+        repo = tmp_path / "private" / "plexius-video-downloader"
+        repo.mkdir(parents=True)
+        log = tmp_path / "calls.log"
+        add_mock(mock_bin, "git", 'exit 0')
+        add_mock(mock_bin, "bun", 'exit 0')
+        add_mock(mock_bin, "open", f'printf "open %s\\n" "$*" >> "{log}"')
+
+        result = run_alias(
+            "18-aliases-misc.sh",
+            f'source "{ALIAS_DIR / "20-functions.sh"}"\npvdup',
+            cwd=tmp_path,
+            env_extra={"HOME": str(tmp_path), "PRIVATE_PROJECTS": str(tmp_path / "private")},
+            path=f"{mock_bin}:{SYSTEM_PATH}",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert log.read_text().splitlines() == ["open chrome://extensions"]
