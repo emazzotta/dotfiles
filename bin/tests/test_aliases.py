@@ -167,3 +167,28 @@ class TestPing:
                            path=f"{mock_bin}:{SYSTEM_PATH}")
 
         assert result.stdout.strip() == "plain example.test"
+
+
+class TestPvdup:
+    def should_pull_and_build_plexius_video_downloader_without_changing_cwd(
+            self, run_alias, mock_bin, tmp_path):
+        repo = tmp_path / "private" / "plexius-video-downloader"
+        repo.mkdir(parents=True)
+        log = tmp_path / "calls.log"
+        add_mock(mock_bin, "git", f'printf "git %s @ %s\\n" "$*" "$PWD" >> "{log}"')
+        add_mock(mock_bin, "bun", f'printf "bun %s @ %s\\n" "$*" "$PWD" >> "{log}"')
+
+        result = run_alias(
+            "18-aliases-misc.sh",
+            "pvdup\npwd",
+            cwd=tmp_path,
+            env_extra={"PRIVATE_PROJECTS": str(tmp_path / "private")},
+            path=f"{mock_bin}:{SYSTEM_PATH}",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(tmp_path.resolve())
+        assert log.read_text().splitlines() == [
+            f"git pull @ {repo.resolve()}",
+            f"bun run build @ {repo.resolve()}",
+        ]
