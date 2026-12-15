@@ -2,19 +2,21 @@
 # sops-seal <plaintext-source> <encrypted-target>
 #
 # Encrypts a plaintext YAML secret to an .enc.yaml target using the nearest
-# .sops.yaml. Places a temp file adjacent to the target so sops walks up to
-# the right .sops.yaml and the .enc.yaml suffix matches the creation rules.
+# .sops.yaml. sops looks for .sops.yaml from its working directory, so it runs
+# in the target's directory, on a temp file there whose .enc.yaml suffix
+# matches the creation rules.
 set -euo pipefail
 
 src="${1:?usage: sops-seal <plaintext-source> <encrypted-target>}"
 dst="${2:?usage: sops-seal <plaintext-source> <encrypted-target>}"
 
 mkdir -p "$(dirname "$dst")"
+dir="$(cd "$(dirname "$dst")" && pwd)"
 
-tmp="$(dirname "$dst")/.sops-seal-$$.enc.yaml"
-sealed="$(dirname "$dst")/.sops-seal-$$.sealed"
+tmp="$dir/.sops-seal-$$.enc.yaml"
+sealed="$dir/.sops-seal-$$.sealed"
 trap 'rm -f "$tmp" "$sealed"' EXIT
 cp "$src" "$tmp"
-sops --encrypt "$tmp" > "$sealed"
+(cd "$dir" && sops --encrypt "$tmp") > "$sealed"
 mv "$sealed" "$dst"
 echo "sealed: $dst"
