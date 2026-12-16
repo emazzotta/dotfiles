@@ -14,6 +14,7 @@ readonly SCRIPTS=(
     "host-resolver"
     "showip"
     "leonardo_account"
+    "leonardo_credentials_delete"
     "leonardo_drive"
     "leonardo_password_refresh"
     "leonardo_start"
@@ -65,6 +66,7 @@ Scripts installed:
   - host-resolver
   - showip
   - leonardo_account
+  - leonardo_credentials_delete
   - leonardo_drive
   - leonardo_password_refresh
   - leonardo_start
@@ -237,6 +239,7 @@ uninstall_scripts() {
     local install_dir="$1"
 
     log "Uninstalling scripts from $install_dir..."
+    warn "This keeps the drive and VPN credentials: run leonardo_credentials_delete first to delete them"
 
     for script in "${SCRIPTS[@]}"; do
         local target="${install_dir}/${script}"
