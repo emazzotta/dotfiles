@@ -12,3 +12,10 @@ _load_bashrc_d() {
 }
 _load_bashrc_d
 unset -f _load_bashrc_d
+
+# >>> Magnitude CLI PATH >>>
+case "$PATH" in
+  "$HOME/.magnitude/bin"|"$HOME/.magnitude/bin":*) ;;
+  *) export PATH="$HOME/.magnitude/bin:$PATH" ;;
+esac
+# <<< Magnitude CLI PATH <<<
