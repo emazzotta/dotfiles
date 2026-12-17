@@ -291,7 +291,7 @@ def _ending_signal(returncode: int) -> int | None:
 IS_DARWIN = platform.system() == "Darwin"
 OPENCODE_ROOT = Path.home() / "Projects" / "private" / "opencode"
 OPENCODE_CONFIG = Path("opencode") / "config" / "opencode" / "opencode.json"
-LOCAL_MODEL_PORTS = (11434, 1234, 8888)
+LOCAL_MODEL_PORTS = (11434, 1234, 8888, 10100)
 LOCAL_PROVIDER_HOSTS = ("host.docker.internal", "localhost", "127.0.0.1")
 LOCAL_PORT_PROBE_TIMEOUT_S = 0.5
 ENV_REF_PATTERN = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")

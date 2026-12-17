@@ -2817,6 +2817,23 @@ class TestLocalModelEnv:
         assert merged_env is not None
         assert merged_env["UNSLOTH_MAC_API"] == "secret-token"
 
+    def test_should_load_magnitude_token_when_its_port_is_open(self, cl, tmp_path, monkeypatch):
+        config = self._write_config(tmp_path, {
+            "magnitude": {
+                "options": {
+                    "baseURL": "http://host.docker.internal:10100/inference/v1",
+                    "apiKey": "{env:MAGNITUDE_MAC_API}",
+                },
+            },
+        })
+        monkeypatch.delenv("MAGNITUDE_MAC_API", raising=False)
+        monkeypatch.setattr(cl, "_port_is_open", lambda host, port: (host, port) == ("127.0.0.1", 10100))
+        monkeypatch.setattr(cl.envify, "values_via_shell", lambda _keys, _env: {"MAGNITUDE_MAC_API": "tok"})
+
+        forward_args, _ = cl.load_local_model_env(config)
+
+        assert forward_args == ["-e", "MAGNITUDE_MAC_API"]
+
     def test_should_skip_envify_when_unsloth_port_is_closed(self, cl, tmp_path, monkeypatch):
         config = self._write_config(tmp_path, {
             "unsloth": {
