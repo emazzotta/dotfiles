@@ -101,7 +101,7 @@ fi
 ### MISC ###
 alias encrypt='hashify'
 alias f='source envify && open "$FOCUS_TRACK"'
-alias ffa='cd "$PRIVATE_PROJECTS/freefall" && make app && make doctor && open app/build/Freefall.app'
+alias ffa='cd "$PRIVATE_PROJECTS/freefall" && make app && make doctor && { pkill -x Freefall; sleep 1; command rm -rf /Applications/Freefall.app && ditto app/build/Freefall.app /Applications/Freefall.app && open /Applications/Freefall.app; }'
 alias lrr='print_and_copy $BOOKLIST_LINK'
 alias localdbs='mysql -h 127.0.0.1 -u root <<< "SHOW DATABASES;"'
 alias vskill='yes | killprocess "vsls-agent";yes | killprocess "Code Helper (Renderer)"'
