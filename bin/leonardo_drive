@@ -64,7 +64,7 @@ mount_drive() {
     printf "${RED}●${RESET} Failed to mount network drive '$NETWORK_DRIVE_FOLDER' at $NETWORK_DRIVE_MOUNT_POINT\n"
 
     if echo "$mount_output" | grep -qiE "authentication error|logon failure|access denied|permission denied|password incorrect"; then
-        print_password_rotation_hint
+        print_password_rotation_hint "The server rejected the AD password stored in the keychain for $AD_ACCOUNT (wrong, or changed in AD)."
     elif [ -n "$(printf '%s' "$mount_output" | tr -d '[:space:]')" ]; then
         printf "${YELLOW}●${RESET} mount_smbfs output:\n%s\n" "$mount_output"
     fi

@@ -142,8 +142,11 @@ load_vpn_shared_secret() {
 }
 
 print_password_rotation_hint() {
-    printf "${YELLOW}●${RESET} Most likely cause: AD password rotated. Recover with:\n"
-    printf "    leonardo_password_refresh                  # update keychain\n"
+    local cause=${1:-"Possible cause: the AD password in the keychain is wrong, missing, or was changed in AD."}
+    local refresh
+    refresh="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/leonardo_password_refresh"
+    printf "${YELLOW}●${RESET} %s Recover with:\n" "$cause"
+    printf "    %s    # store the AD password again\n" "$refresh"
     printf "    sudo macosvpn delete --name LeonardoVPN    # drop stale L2TP config\n"
     printf "    leo                                        # reconnect VPN (if needed), then mount\n"
 }
