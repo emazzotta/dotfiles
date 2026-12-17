@@ -200,7 +200,7 @@ def _resolve_via_server(*keys: str) -> dict[str, str]:
 
 
 def _resolve_missing(keys: tuple[str, ...]) -> dict[str, str]:
-    missing = [k for k in keys if k not in os.environ]
+    missing = [k for k in keys if not os.environ.get(k)]
     if not missing:
         return {}
     resolved = (

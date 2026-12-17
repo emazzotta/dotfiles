@@ -91,6 +91,15 @@ class TestLoadEnv:
 
         assert resolved == []
 
+    def should_resolve_keys_present_but_empty(self, envify, monkeypatch):
+        monkeypatch.setenv("ENVIFY_TEST_A", "")
+        monkeypatch.setattr(envify, "_keyguard_available", lambda: False)
+        monkeypatch.setattr(envify, "_resolve_via_server", lambda *keys: {"ENVIFY_TEST_A": "stored"})
+
+        envify.load_env(("ENVIFY_TEST_A",))
+
+        assert os.environ["ENVIFY_TEST_A"] == "stored"
+
 
 class TestLoadEnvViaShell:
     KEYS = ("ENVIFY_TEST_A", "ENVIFY_TEST_B")
