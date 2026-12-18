@@ -2,8 +2,14 @@
 """Transcribe the audio on stdin and print the text as one JSON line.
 
 web-terminal pipes a voice note over ssh into this script on the devbox. The audio stays
-in memory (at most 20 MB and 600 s, any format ffmpeg reads). One run loads the model,
-works and ends.
+in memory (at most 20 MB and 600 s, any format ffmpeg reads).
+
+The default model, parakeet (Fluid Speech Pro, a fine-tune of Parakeet TDT 0.6B v3), stays
+loaded in a server that `--serve` starts (the devbox's stt sidecar). A run decodes the
+audio and hands it to that server on WT_TRANSCRIBE_SERVER (default 127.0.0.1:10301); when
+the server does not answer, it falls back to Whisper small. Whisper tiny, also loaded in the
+server, picks the language, since Parakeet only writes the words. A Whisper model named with
+--model loads in the run itself, works and ends.
 
 Success: exit 0 and one line on stdout, for example
   {"text": "...", "language": "en", "language_probability": 0.97, "low_confidence": false,
@@ -12,10 +18,10 @@ Refusal: exit 3 and one line {"refused": "<code>", "detail": "<sentence>"}, with
 busy, low_memory, model_missing, not_installed, too_large, too_long, no_audio or timeout.
 A refusal can come before stdin is read. A usage error exits 2, any other failure exits
 with its own code and text on stderr, with nothing on stdout.
-seconds is the audio length, elapsed the model load plus the transcription. The language
-probability is 1.0 when one code forces the language.
+seconds is the audio length, elapsed the model load plus the transcription (the server's
+model is loaded already). The language probability is 1.0 when one code forces the language.
 
---fetch is the only code path that uses the network. It reads no stdin.
+--fetch is the only code path that uses the internet. It reads no stdin.
 """
 from __future__ import annotations
 
@@ -28,13 +34,14 @@ import os
 import resource
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from types import FrameType
@@ -42,13 +49,25 @@ from typing import Any, BinaryIO, Final, NoReturn, Protocol, TextIO
 
 import scriptlog
 
-MODELS: Final = ("tiny", "base", "small")
-DEFAULT_MODEL: Final = "small"
+PARAKEET: Final = "parakeet"
+WHISPER_MODELS: Final = ("tiny", "base", "small")
+MODELS: Final = (PARAKEET, *WHISPER_MODELS)
+DEFAULT_MODEL: Final = PARAKEET
+FALLBACK_MODEL: Final = "small"
+LANGUAGE_MODEL: Final = "tiny"
 MODEL_SHA256: Final = {
+    PARAKEET: "d2f8bfbb1fa399f207cde85aa3fabee0d67f6730cb31cbf31832c10de69f9c3c",
     "tiny": "dcb76c6586fc06cbdac6dd21f14cfd129cc4cdd9dce19bf4ffa62e59cbe6e6d1",
     "base": "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9",
     "small": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671",
 }
+CHECKED_FILE: Final = {PARAKEET: "encoder-model.int8.onnx.data"}
+WHISPER_FILE: Final = "model.bin"
+PARAKEET_REPO: Final = "rhasspy/fluid-speech-pro-onnx-int8"
+PARAKEET_REVISION: Final = "b44d4b4a84034f9e65b2a34a8333ea1b518c201e"
+PARAKEET_FILES: Final = ("encoder-model.int8.onnx*", "decoder_joint-model.int8.onnx*", "vocab.txt", "config.json")
+PARAKEET_TYPE: Final = "nemo-conformer-tdt"
+CHUNK_SECONDS: Final = 25
 MODEL_BUDGET_GIB: Final = {"tiny": 0.5, "base": 0.75, "small": 1.0}
 RESERVE_GIB: Final = 2.0
 GIB: Final = 1024 ** 3
@@ -62,6 +81,13 @@ DECODE_TIMEOUT: Final = 60
 DEFAULT_TIME_LIMIT: Final = 300.0
 SAMPLE_RATE: Final = 16000
 BYTES_PER_SAMPLE: Final = 4
+MAX_SAMPLE_BYTES: Final = (MAX_AUDIO_SECONDS + 1) * SAMPLE_RATE * BYTES_PER_SAMPLE
+
+SERVER_ENV: Final = "WT_TRANSCRIBE_SERVER"
+DEFAULT_SERVER: Final = "127.0.0.1:10301"
+CONNECT_TIMEOUT: Final = 2.0
+SERVER_READ_TIMEOUT: Final = 120.0
+MAX_LINE_BYTES: Final = 64 * 1024
 
 QUIET_DB: Final = -50.0
 RETRY_MAX_SECONDS: Final = 60
@@ -182,24 +208,72 @@ class WhisperEngine:
 
     def detect_language(self, samples: Samples) -> dict[str, float]:
         try:
-            _, _, probabilities = self._model.detect_language(self._audio(samples), vad_filter=True)
+            _, _, probabilities = self._model.detect_language(self.audio(samples), vad_filter=True)
         except ValueError:
             return {}
         return dict(probabilities)
 
     def segments(self, samples: Samples, language: str, vad_filter: bool) -> Iterator[Segment]:
-        found, _ = self._model.transcribe(self._audio(samples), language=language,
+        found, _ = self._model.transcribe(self.audio(samples), language=language,
                                           vad_filter=vad_filter, beam_size=BEAM_SIZE)
         for segment in found:
             yield Segment(segment.start, segment.text)
 
     def level_db(self, samples: Samples) -> float:
-        audio = self._audio(samples)
+        audio = self.audio(samples)
         rms = math.sqrt(float(self._numpy.vdot(audio, audio)) / audio.size)
         return 20 * math.log10(rms) if rms > 0 else -math.inf
 
-    def _audio(self, samples: Samples) -> Any:
+    def audio(self, samples: Samples) -> Any:
         return self._numpy.frombuffer(samples.raw, dtype="<f4")
+
+
+Span = tuple[int, int]
+
+
+def merged_spans(spans: Iterable[Mapping[str, int]], limit: int = CHUNK_SECONDS * SAMPLE_RATE) -> list[Span]:
+    """Speech spans joined, with the pauses between them, into chunks of at most `limit` samples."""
+    merged: list[Span] = []
+    for span in spans:
+        if merged and span["end"] - merged[-1][0] <= limit:
+            merged[-1] = (merged[-1][0], span["end"])
+        else:
+            merged.append((span["start"], span["end"]))
+    return merged
+
+
+def windows(count: int, size: int = CHUNK_SECONDS * SAMPLE_RATE) -> list[Span]:
+    return [(start, min(start + size, count)) for start in range(0, count, size)]
+
+
+class ParakeetEngine:
+    """Parakeet writes the words chunk by chunk; Whisper tiny hears the language and the level."""
+
+    def __init__(self, parakeet_dir: Path, language_dir: Path) -> None:
+        self._whisper = WhisperEngine(language_dir)
+        try:
+            import onnx_asr
+            import onnxruntime
+            from faster_whisper.vad import VadOptions, get_speech_timestamps
+        except ImportError as error:
+            raise Refusal(Code.NOT_INSTALLED, f"the Python package {error.name} is not installed") from error
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = CPU_THREADS
+        self._model = onnx_asr.load_model(PARAKEET_TYPE, str(parakeet_dir), quantization="int8", sess_options=options)
+        vad = VadOptions(max_speech_duration_s=CHUNK_SECONDS)
+        self._speech = lambda audio: get_speech_timestamps(audio, vad)
+
+    def detect_language(self, samples: Samples) -> Mapping[str, float]:
+        return self._whisper.detect_language(samples)
+
+    def segments(self, samples: Samples, language: str, vad_filter: bool) -> Iterator[Segment]:
+        audio = self._whisper.audio(samples)
+        spans = merged_spans(self._speech(audio)) if vad_filter else windows(samples.count)
+        for start, end in spans:
+            yield Segment(start / SAMPLE_RATE, self._model.recognize(audio[start:end], sample_rate=SAMPLE_RATE))
+
+    def level_db(self, samples: Samples) -> float:
+        return self._whisper.level_db(samples)
 
 
 def words_in(text: str) -> int:
@@ -398,22 +472,78 @@ def require_length(samples: Samples) -> None:
         raise Refusal(Code.TOO_LONG, f"the audio is longer than {MAX_AUDIO_SECONDS} seconds")
 
 
+def transcribed(engine: SpeechEngine, samples: Samples, languages: tuple[str, ...], model: str,
+                started: float) -> Transcript:
+    language = choose_language(engine, samples, languages)
+    verdict = transcribe_audio(engine, samples, language.code)
+    return Transcript(verdict, language, samples.seconds, model, time.monotonic() - started)
+
+
 def transcribe(options: Options, model_dir: Path, samples: Samples) -> Transcript:
     started = time.monotonic()
-    engine = WhisperEngine(model_dir)
-    language = choose_language(engine, samples, options.languages)
-    verdict = transcribe_audio(engine, samples, language.code)
-    return Transcript(verdict, language, samples.seconds, options.model, time.monotonic() - started)
+    return transcribed(WhisperEngine(model_dir), samples, options.languages, options.model, started)
 
 
-def transcribe_stdin(options: Options) -> Transcript:
+def read_samples() -> Samples:
+    samples = decode(read_audio(sys.stdin.buffer))
+    require_length(samples)
+    return samples
+
+
+def transcribe_here(options: Options, samples: Samples | None = None) -> dict[str, object]:
+    require_free_memory(options.model)
+    model_dir = require_model(options.model)
+    os.nice(NICE_INCREMENT)
+    return result_line(transcribe(options, model_dir, read_samples() if samples is None else samples))
+
+
+def server_address() -> tuple[str, int]:
+    host, _, port = (os.environ.get(SERVER_ENV) or DEFAULT_SERVER).rpartition(":")
+    return host, int(port)
+
+
+def server_answer(reply: bytes) -> dict[str, object]:
+    if not reply:
+        raise ConnectionError("the server closed the connection without an answer")
+    try:
+        line = json.loads(reply)
+        refused = Code(line["refused"]) if "refused" in line else None
+    except (ValueError, KeyError, TypeError) as error:
+        raise Failure(f"the server answered something unreadable: {error}") from error
+    if not isinstance(line, dict):
+        raise Failure("the server answered something other than an object")
+    if refused is not None:
+        raise Refusal(refused, str(line.get("detail", "")))
+    if "failed" in line:
+        raise Failure(f"the server failed: {line['failed']}")
+    return line
+
+
+def ask_server(address: tuple[str, int], languages: tuple[str, ...], samples: Samples) -> dict[str, object]:
+    with socket.create_connection(address, timeout=CONNECT_TIMEOUT) as connection:
+        connection.settimeout(None)
+        connection.sendall(json.dumps({"languages": list(languages)}).encode() + b"\n")
+        connection.sendall(samples.raw)
+        connection.shutdown(socket.SHUT_WR)
+        with connection.makefile("rb") as replies:
+            return server_answer(replies.readline(MAX_LINE_BYTES))
+
+
+def heard_by_server(options: Options) -> dict[str, object]:
+    samples = read_samples()
+    try:
+        return ask_server(server_address(), options.languages, samples)
+    except OSError as error:
+        print(f"wt-transcribe: the {PARAKEET} server does not answer ({error}), using {FALLBACK_MODEL}",
+              file=sys.stderr)
+    return transcribe_here(replace(options, model=FALLBACK_MODEL), samples)
+
+
+def transcribe_stdin(options: Options) -> dict[str, object]:
     with time_limit(options.time_limit), exclusive_run():
-        require_free_memory(options.model)
-        model_dir = require_model(options.model)
-        os.nice(NICE_INCREMENT)
-        samples = decode(read_audio(sys.stdin.buffer))
-        require_length(samples)
-        return transcribe(options, model_dir, samples)
+        if options.model == PARAKEET:
+            return heard_by_server(options)
+        return transcribe_here(options)
 
 
 def peak_mb() -> int:
@@ -434,11 +564,15 @@ def result_line(transcript: Transcript) -> dict[str, object]:
     }
 
 
+def refusal_line(refusal: Refusal) -> dict[str, object]:
+    return {"refused": refusal.code.value, "detail": refusal.detail}
+
+
 def run(options: Options) -> tuple[int, dict[str, object]]:
     try:
-        return 0, result_line(transcribe_stdin(options))
+        return 0, transcribe_stdin(options)
     except Refusal as refusal:
-        return REFUSED_EXIT, {"refused": refusal.code.value, "detail": refusal.detail}
+        return REFUSED_EXIT, refusal_line(refusal)
 
 
 @contextmanager
@@ -472,7 +606,7 @@ def sha256_of(path: Path) -> str:
 def checksum_matches(name: str, folder: Path) -> bool:
     expected = MODEL_SHA256[name]
     try:
-        actual = sha256_of(folder / "model.bin")
+        actual = sha256_of(folder / CHECKED_FILE.get(name, WHISPER_FILE))
     except OSError as error:
         actual = f"unreadable ({error.strerror})"
     if actual != expected:
@@ -480,12 +614,72 @@ def checksum_matches(name: str, folder: Path) -> bool:
     return actual == expected
 
 
+def download_parakeet(folder: Path) -> None:
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError as error:
+        raise Failure("huggingface_hub is not installed, so nothing can be downloaded") from error
+    snapshot_download(PARAKEET_REPO, revision=PARAKEET_REVISION, allow_patterns=list(PARAKEET_FILES),
+                      local_dir=str(folder))
+
+
 def download_files(name: str, folder: Path) -> None:
+    if name == PARAKEET:
+        download_parakeet(folder)
+        return
     try:
         from faster_whisper.utils import download_model
     except ImportError as error:
         raise Failure("faster-whisper is not installed, so nothing can be downloaded") from error
     download_model(name, output_dir=str(folder))
+
+
+def request_from(stream: BinaryIO) -> tuple[tuple[str, ...], Samples]:
+    header = json.loads(stream.readline(MAX_LINE_BYTES))
+    languages = language_list(",".join(header["languages"]))
+    raw = stream.read(MAX_SAMPLE_BYTES + 1)
+    if len(raw) > MAX_SAMPLE_BYTES:
+        raise Refusal(Code.TOO_LONG, f"the audio is longer than {MAX_AUDIO_SECONDS} seconds")
+    return languages, Samples(raw[:len(raw) // BYTES_PER_SAMPLE * BYTES_PER_SAMPLE])
+
+
+def answer_request(stream: BinaryIO, engine: SpeechEngine) -> dict[str, object]:
+    started = time.monotonic()
+    try:
+        languages, samples = request_from(stream)
+        return result_line(transcribed(engine, samples, languages, PARAKEET, started))
+    except Refusal as refusal:
+        return refusal_line(refusal)
+    except (ValueError, KeyError, TypeError, argparse.ArgumentTypeError) as error:
+        return {"failed": f"unreadable request: {error}"}
+
+
+def answer_connection(connection: socket.socket, engine: SpeechEngine) -> None:
+    connection.settimeout(SERVER_READ_TIMEOUT)
+    try:
+        with connection.makefile("rb") as stream:
+            line = answer_request(stream, engine)
+        connection.sendall(json.dumps(line).encode() + b"\n")
+    except OSError as error:
+        scriptlog.error(f"request failed: {error}")
+
+
+def load_server_engine() -> ParakeetEngine:
+    try:
+        return ParakeetEngine(require_model(PARAKEET), require_model(LANGUAGE_MODEL))
+    except Refusal as refusal:
+        raise Failure(refusal.detail) from refusal
+
+
+def serve() -> int:
+    engine = load_server_engine()
+    address = server_address()
+    with socket.create_server(address) as listener:
+        scriptlog.info(f"{PARAKEET}: listening on {address[0]}:{address[1]}")
+        while True:
+            connection, _ = listener.accept()
+            with connection:
+                answer_connection(connection, engine)
 
 
 def download_into(name: str, target: Path) -> bool:
@@ -553,6 +747,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"end the run with the refusal timeout (default: {DEFAULT_TIME_LIMIT:g})")
     parser.add_argument("--fetch", nargs="+", choices=MODELS, metavar="MODEL",
                         help="download and check these models into the store, then end")
+    parser.add_argument("--serve", action="store_true",
+                        help=f"keep {PARAKEET} and {LANGUAGE_MODEL} loaded and answer runs on {SERVER_ENV} "
+                             f"(default: {DEFAULT_SERVER})")
     return parser
 
 
@@ -561,6 +758,8 @@ def main(argv: list[str]) -> int:
     try:
         if arguments.fetch:
             return fetch(arguments.fetch)
+        if arguments.serve:
+            return serve()
         return transcribe_command(Options(arguments.model, arguments.language, arguments.time_limit))
     except Failure as failure:
         print(f"wt-transcribe: {failure}", file=sys.stderr)

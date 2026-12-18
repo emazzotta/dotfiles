@@ -8,8 +8,10 @@ import os
 import re
 import resource
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 from contextlib import contextmanager, nullcontext
@@ -37,6 +39,7 @@ def mod(load_script):
 def sandbox(monkeypatch, tmp_path):
     monkeypatch.setenv("WT_TRANSCRIBE_LOCK", str(tmp_path / "run.lock"))
     monkeypatch.setenv("WT_TRANSCRIBE_MODELS", str(tmp_path / "models"))
+    monkeypatch.setenv("WT_TRANSCRIBE_SERVER", "127.0.0.1:1")
     monkeypatch.setattr(os, "nice", lambda increment: 0)
 
 
@@ -756,10 +759,36 @@ class TestFetch:
 
     def should_pin_the_checksum_of_each_model_in_the_script(self, mod):
         assert mod.MODEL_SHA256 == {
+            "parakeet": "d2f8bfbb1fa399f207cde85aa3fabee0d67f6730cb31cbf31832c10de69f9c3c",
             "tiny": "dcb76c6586fc06cbdac6dd21f14cfd129cc4cdd9dce19bf4ffa62e59cbe6e6d1",
             "base": "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9",
             "small": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671",
         }
+
+    def should_check_the_parakeet_encoder_weights_instead_of_a_model_bin(self, mod, monkeypatch, tmp_path, capfd):
+        def download(name, folder):
+            (folder / "encoder-model.int8.onnx.data").write_bytes(b"encoder weights")
+
+        monkeypatch.setattr(mod, "download_files", download)
+        monkeypatch.setitem(mod.MODEL_SHA256, "parakeet", hashlib.sha256(b"encoder weights").hexdigest())
+
+        code, out, err = run_main(mod, monkeypatch, capfd, ["--fetch", "parakeet"])
+
+        assert (code, (tmp_path / "models" / "parakeet" / "encoder-model.int8.onnx.data").read_bytes()) == (
+            0, b"encoder weights")
+
+    def should_fetch_parakeet_at_the_pinned_revision_and_only_its_onnx_asr_files(self, mod, monkeypatch, tmp_path):
+        calls = []
+        hub = types.ModuleType("huggingface_hub")
+        hub.snapshot_download = lambda repo, **options: calls.append((repo, options))
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+
+        mod.download_files("parakeet", tmp_path)
+
+        assert calls == [("rhasspy/fluid-speech-pro-onnx-int8", {
+            "revision": "b44d4b4a84034f9e65b2a34a8333ea1b518c201e",
+            "allow_patterns": ["encoder-model.int8.onnx*", "decoder_joint-model.int8.onnx*", "vocab.txt", "config.json"],
+            "local_dir": str(tmp_path)})]
 
     def should_fail_with_text_on_stderr_when_the_download_raises(self, mod, monkeypatch, tmp_path, capfd):
         def broken(name, folder):
@@ -833,6 +862,204 @@ class TestDecode:
         assert sorted(path.name for path in tmp_path.iterdir()) == sorted([*before, "run.lock"])
 
 
+@contextmanager
+def serving(mod, engine, answers=1):
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def loop():
+        for _ in range(answers):
+            connection, _ = listener.accept()
+            with connection:
+                mod.answer_connection(connection, engine)
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    try:
+        yield f"127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        thread.join(5)
+        listener.close()
+
+
+@contextmanager
+def answering(line):
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def loop():
+        connection, _ = listener.accept()
+        with connection:
+            with connection.makefile("rb") as stream:
+                stream.read()
+            connection.sendall(line)
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    try:
+        yield f"127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        thread.join(5)
+        listener.close()
+
+
+def no_whisper_here(monkeypatch, mod):
+    def built(model_dir):
+        raise AssertionError("Whisper loaded in the run")
+
+    monkeypatch.setattr(mod, "WhisperEngine", built)
+
+
+class TestServer:
+    def should_answer_a_run_from_the_server_with_the_parakeet_model(self, mod, monkeypatch, tmp_path, capfd):
+        engine = FakeEngine(mod, filtered=said("Ciao a tutti"), probabilities={"it": 0.9, "en": 0.1})
+        samples = silence(mod, 3)
+        monkeypatch.setattr(mod, "decode", lambda audio: samples)
+        no_whisper_here(monkeypatch, mod)
+
+        with serving(mod, engine) as address:
+            monkeypatch.setenv("WT_TRANSCRIBE_SERVER", address)
+            code, out, err = run_main(mod, monkeypatch, capfd, [], audio=b"audio")
+
+        line = json.loads(out)
+        assert (code, line["text"], line["language"], line["model"], line["seconds"]) == (
+            0, "Ciao a tutti", "it", "parakeet", 3.0)
+        assert engine.received[0].raw == samples.raw
+
+    def should_send_the_languages_the_run_was_given(self, mod, monkeypatch, tmp_path, capfd):
+        engine = FakeEngine(mod, filtered=said("Hallo"))
+        monkeypatch.setattr(mod, "decode", lambda audio: silence(mod, 1))
+
+        with serving(mod, engine) as address:
+            monkeypatch.setenv("WT_TRANSCRIBE_SERVER", address)
+            code, out, err = run_main(mod, monkeypatch, capfd, ["--language", "de"], audio=b"audio")
+
+        assert (json.loads(out)["language"], engine.detections) == ("de", 0)
+
+    def should_fall_back_to_whisper_small_when_the_server_does_not_answer(self, mod, monkeypatch, tmp_path, capfd):
+        ready_run(mod, monkeypatch, tmp_path, FakeEngine(mod, filtered=said("Hello")))
+
+        code, out, err = run_main(mod, monkeypatch, capfd, [], audio=b"audio")
+
+        assert (code, json.loads(out)["model"], "parakeet server does not answer" in err) == (0, "small", True)
+
+    def should_pass_on_a_refusal_from_the_server(self, mod, monkeypatch, tmp_path, capfd):
+        monkeypatch.setattr(mod, "decode", lambda audio: silence(mod, 1))
+        no_whisper_here(monkeypatch, mod)
+
+        with answering(b'{"refused": "too_long", "detail": "too long"}\n') as address:
+            monkeypatch.setenv("WT_TRANSCRIBE_SERVER", address)
+            code, out, err = run_main(mod, monkeypatch, capfd, [], audio=b"audio")
+
+        assert (code, json.loads(out)) == (3, {"refused": "too_long", "detail": "too long"})
+
+    @pytest.mark.parametrize("reply", [b'{"failed": "boom"}\n', b"not json\n", b"[1, 2]\n"])
+    def should_fail_without_falling_back_on_a_broken_answer(self, mod, monkeypatch, tmp_path, capfd, reply):
+        monkeypatch.setattr(mod, "decode", lambda audio: silence(mod, 1))
+        no_whisper_here(monkeypatch, mod)
+
+        with answering(reply) as address:
+            monkeypatch.setenv("WT_TRANSCRIBE_SERVER", address)
+            code, out, err = run_main(mod, monkeypatch, capfd, [], audio=b"audio")
+
+        assert (code, out, err.startswith("wt-transcribe: the server")) == (1, "", True)
+
+    def should_fall_back_when_the_server_closes_without_an_answer(self, mod, monkeypatch, tmp_path, capfd):
+        ready_run(mod, monkeypatch, tmp_path, FakeEngine(mod, filtered=said("Hello")))
+
+        with answering(b"") as address:
+            monkeypatch.setenv("WT_TRANSCRIBE_SERVER", address)
+            code, out, err = run_main(mod, monkeypatch, capfd, [], audio=b"audio")
+
+        assert (code, json.loads(out)["model"]) == (0, "small")
+
+    def should_answer_an_unreadable_request_and_keep_serving(self, mod):
+        engine = FakeEngine(mod, filtered=said("Still here"))
+
+        with serving(mod, engine, answers=2) as address:
+            host, port = address.split(":")
+            with socket.create_connection((host, int(port))) as broken:
+                broken.sendall(b"no header at all\n")
+                broken.shutdown(socket.SHUT_WR)
+                first = json.loads(broken.makefile("rb").readline())
+            second = mod.ask_server((host, int(port)), ("en",), silence(mod, 1))
+
+        assert ("failed" in first, second["text"]) == (True, "Still here")
+
+    def should_refuse_samples_longer_than_the_cap(self, mod):
+        stream = io.BytesIO(b'{"languages": ["en"]}\n' + bytes(mod.MAX_SAMPLE_BYTES + 4))
+
+        line = mod.answer_request(stream, FakeEngine(mod))
+
+        assert line["refused"] == "too_long"
+
+    def should_read_its_address_from_the_environment(self, mod, monkeypatch):
+        monkeypatch.delenv("WT_TRANSCRIBE_SERVER")
+        default = mod.server_address()
+        monkeypatch.setenv("WT_TRANSCRIBE_SERVER", "10.0.0.2:4000")
+
+        assert (default, mod.server_address()) == (("127.0.0.1", 10301), ("10.0.0.2", 4000))
+
+    def should_name_a_missing_model_when_serving(self, mod, monkeypatch, capfd):
+        code, out, err = run_main(mod, monkeypatch, capfd, ["--serve"])
+
+        assert (code, "wt-transcribe --fetch parakeet" in err) == (1, True)
+
+
+class TestChunks:
+    def should_join_speech_spans_into_chunks_of_at_most_the_limit(self, mod):
+        spans = [{"start": 0, "end": 10}, {"start": 15, "end": 25}, {"start": 30, "end": 45}, {"start": 50, "end": 55}]
+
+        assert mod.merged_spans(spans, limit=30) == [(0, 25), (30, 55)]
+
+    def should_keep_a_span_longer_than_the_limit_on_its_own(self, mod):
+        assert mod.merged_spans([{"start": 0, "end": 5}, {"start": 6, "end": 50}], limit=20) == [(0, 5), (6, 50)]
+
+    def should_cut_unfiltered_audio_into_windows(self, mod):
+        assert (mod.windows(25, size=10), mod.windows(0, size=10)) == ([(0, 10), (10, 20), (20, 25)], [])
+
+
+class TestParakeetEngine:
+    @pytest.fixture
+    def engine(self, mod, monkeypatch, tmp_path):
+        numpy = pytest.importorskip("numpy")
+        stub_faster_whisper(monkeypatch, mod)
+        heard = []
+
+        class Model:
+            def recognize(self, audio, sample_rate):
+                heard.append((len(audio), sample_rate))
+                return f"chunk {len(heard)}"
+
+        loaded = []
+        onnx_asr = types.ModuleType("onnx_asr")
+        onnx_asr.load_model = lambda kind, path, **options: loaded.append((kind, path, options)) or Model()
+        runtime = types.ModuleType("onnxruntime")
+        runtime.SessionOptions = types.SimpleNamespace
+        vad = types.ModuleType("faster_whisper.vad")
+        vad.VadOptions = lambda **options: options
+        vad.get_speech_timestamps = lambda audio, options: [{"start": 0, "end": 16000}, {"start": 32000, "end": 48000}]
+        for name, module in (("onnx_asr", onnx_asr), ("onnxruntime", runtime), ("faster_whisper.vad", vad)):
+            monkeypatch.setitem(sys.modules, name, module)
+        built = mod.ParakeetEngine(tmp_path / "parakeet", tmp_path / "tiny")
+        return types.SimpleNamespace(engine=built, heard=heard, loaded=loaded, numpy=numpy)
+
+    def should_load_the_int8_onnx_asr_model_with_four_threads(self, engine, tmp_path):
+        kind, path, options = engine.loaded[0]
+
+        assert (kind, path, options["quantization"], options["sess_options"].intra_op_num_threads) == (
+            "nemo-conformer-tdt", str(tmp_path / "parakeet"), "int8", 4)
+
+    def should_hear_the_speech_chunks_with_their_start(self, mod, engine):
+        segments = list(engine.engine.segments(silence(mod, 4), "en", True))
+
+        assert ([(segment.start, segment.text) for segment in segments], engine.heard) == (
+            [(0.0, "chunk 1")], [(48000, 16000)])
+
+    def should_hear_fixed_windows_without_the_speech_filter(self, mod, engine):
+        segments = list(engine.engine.segments(silence(mod, 30), "en", False))
+
+        assert [segment.start for segment in segments] == [0.0, 25.0]
+
+
 def real_model_for(mod):
     missing = [name for name in ("faster_whisper", "numpy") if importlib.util.find_spec(name) is None]
     if missing:
@@ -840,10 +1067,10 @@ def real_model_for(mod):
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg is not installed")
     free = mod.free_bytes(mod.CGROUP_DIR, mod.MEMINFO)
-    for name in reversed(mod.MODELS):
+    for name in reversed(mod.WHISPER_MODELS):
         if (REAL_STORE / name).is_dir() and free is not None and free >= mod.needed_bytes(name):
             return name
-    pytest.skip(f"no model of {', '.join(mod.MODELS)} in {REAL_STORE} fits the free memory ({free})")
+    pytest.skip(f"no model of {', '.join(mod.WHISPER_MODELS)} in {REAL_STORE} fits the free memory ({free})")
 
 
 def transcribe_for_real(audio, model):
@@ -873,3 +1100,31 @@ class TestWithARealModel:
         heard = transcribe_for_real(music, model)
 
         assert heard["text"] == "" or heard["low_confidence"] is True
+
+    def should_hear_the_speech_fixture_through_a_served_parakeet(self, mod, tmp_path):
+        missing = [name for name in ("onnx_asr", "faster_whisper", "numpy") if importlib.util.find_spec(name) is None]
+        if missing or not all((REAL_STORE / name).is_dir() for name in ("parakeet", "tiny")):
+            pytest.skip(f"parakeet and tiny in {REAL_STORE} and onnx_asr are needed ({missing})")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{probe.getsockname()[1]}"
+        environment = {**os.environ, "WT_TRANSCRIBE_MODELS": str(REAL_STORE), "WT_TRANSCRIBE_SERVER": address,
+                       "WT_TRANSCRIBE_LOCK": str(tmp_path / "run.lock")}
+        server = subprocess.Popen([sys.executable, str(SCRIPT), "--serve"], env=environment,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            for _ in range(600):
+                with socket.socket() as attempt:
+                    if attempt.connect_ex(("127.0.0.1", int(address.rsplit(":", 1)[1]))) == 0:
+                        break
+                time.sleep(0.1)
+            done = subprocess.run([sys.executable, str(SCRIPT)], input=SPEECH_FIXTURE.read_bytes(),
+                                  capture_output=True, env=environment, timeout=120, check=False)
+        finally:
+            server.terminate()
+            server.wait(10)
+
+        heard = json.loads(done.stdout)
+        words = re.sub(r"[^a-z ]", "", heard["text"].lower())
+        assert "ask not what your country can do for you" in words
+        assert (heard["language"], heard["model"], done.stderr) == ("en", "parakeet", b"")
