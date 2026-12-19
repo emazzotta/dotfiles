@@ -18,7 +18,7 @@ from pathlib import Path
 from subprocess import SubprocessError, run
 from typing import Any, Final
 
-MODEL: Final = "haiku"
+MODEL: Final = "sonnet"
 # The web terminal ends the command after 30 s; giving up first leaves no orphaned model call.
 TIMEOUT_SECONDS: Final = 27
 FOLLOW_UP_SECONDS: Final = 300

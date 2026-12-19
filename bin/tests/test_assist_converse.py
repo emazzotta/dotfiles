@@ -46,7 +46,7 @@ class TestAssistConverse:
         args = arguments(tmp_path)
         assert (result.returncode, result.stdout) == (0, "It is 21 degrees.\n")
         assert (tmp_path / "stdin").read_text() == "how warm is the living room"
-        assert args[args.index("--model") + 1] == "haiku"
+        assert args[args.index("--model") + 1] == "sonnet"
         assert args[args.index("--allowedTools") + 1] == "mcp__home-assistant"
         assert "--resume" not in args
 
