@@ -7,7 +7,6 @@ import sys
 import tempfile
 import time
 from contextlib import redirect_stderr
-from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -15,8 +14,6 @@ import pytest
 
 SESSION = UUID("4a015f0f-199b-4270-9c06-fecc5d85b976")
 PANE = "%4"
-LONG_AGO = datetime(2020, 1, 1, tzinfo=UTC)
-LONG_AFTER = datetime(2100, 1, 1, tzinfo=UTC)
 SUBAGENT = "a3f9c2e1b7d04e55"
 QUESTION = {"questions": [{"question": "Tea or coffee?"}]}
 
@@ -38,18 +35,12 @@ def notify(load_script, tmp_path, monkeypatch):
     return module
 
 
-def _reader(notify, kind):
-    return lambda: notify.presence.Presence(kind)
-
-
-@pytest.fixture
-def at_a_computer(notify):
-    return _reader(notify, "computer")
-
-
 @pytest.fixture
 def from_telegram(notify, monkeypatch):
     monkeypatch.setattr(notify, "window_marks", lambda: notify.WindowMarks("automation"))
+
+
+ANSWER_FIELDS = {"presence": "unknown", "seen": None}
 
 
 def _record_kill(window, arguments):
@@ -91,28 +82,6 @@ def _armed_token(spawned):
     return arguments[2]
 
 
-class TestFirstSentence:
-    @pytest.mark.parametrize("message, expected", [
-        ("Emanuele, done: pushed 2 commits. The pipeline is green.", "Done: pushed 2 commits."),
-        ("Emanuele, 2026-11-03 02:10 CET (session 4a01, container f635): ready to push?", "Ready to push?"),
-        ("**Waiting** for your `OK` on [MR !42](https://example.com/42).", "Waiting for your OK on MR !42."),
-        ("\n\n## Summary\n- first point\n- second point", "Summary"),
-        ("1. Ship it", "Ship it"),
-    ])
-    def should_take_the_first_sentence_without_canary_or_markdown(self, notify, message, expected):
-        assert notify.first_sentence(message) == expected
-
-    @pytest.mark.parametrize("message", ["", "Emanuele, ", "  \n  "])
-    def should_fall_back_when_the_reply_has_no_text(self, notify, message):
-        assert notify.first_sentence(message) == notify.FINISHED_FALLBACK
-
-    def should_cap_a_long_sentence_with_an_ellipsis(self, notify):
-        sentence = notify.first_sentence("word " * 100)
-
-        assert len(sentence) == notify.SENTENCE_LIMIT
-        assert sentence.endswith("\u2026")
-
-
 class TestPromptSentence:
     @pytest.mark.parametrize("tool_name, tool_input, expected", [
         ("AskUserQuestion", {"questions": [{"question": "Tea or coffee?"}]}, "Asks: Tea or coffee?"),
@@ -125,13 +94,13 @@ class TestPromptSentence:
         assert notify.prompt_sentence(tool_name, tool_input) == expected
 
 
-class TestFinishedPing:
-    def should_arm_a_ping_with_the_first_sentence_when_claude_stops(self, notify, spawned, delivered):
+class TestStopPing:
+    def should_send_the_whole_reply_as_an_answer_when_claude_stops_in_any_window(self, notify, spawned, delivered):
         _hook(notify, "Stop", last_assistant_message="Emanuele, done. Details follow.", background_tasks=[])
 
         assert notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None) == 0
-        assert delivered == [{"session": str(SESSION), "container": "f635a28c3a2e", "title": None, "text": "Done.",
-                              "kind": "finished"}]
+        assert delivered == [{"session": str(SESSION), "container": "f635a28c3a2e", "title": None,
+                              "text": "Emanuele, done. Details follow.", "kind": "answer", **ANSWER_FIELDS}]
 
     def should_name_the_session_by_its_title(self, notify, spawned, delivered, tmp_path):
         transcript = tmp_path / "projects" / "-workspace" / f"{SESSION}.jsonl"
@@ -151,14 +120,26 @@ class TestFinishedPing:
 
         assert [body["title"] for body in delivered] == [None]
 
-    def should_wait_ten_minutes_in_short_polls_before_sending_while_someone_is_at_a_computer(
-            self, notify, spawned, delivered, at_a_computer):
+    def should_send_at_the_first_poll_whoever_is_at_a_web_terminal(self, notify, spawned, delivered):
+        folder = notify.presence.PRESENCE_DIR
+        folder.mkdir(parents=True)
+        (folder / "terminal").write_text(f"{int(time.time())} computer\n")
         _hook(notify, "Stop", last_assistant_message="Done.")
         waited = []
 
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append, presence_reader=at_a_computer)
+        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append)
 
-        assert waited == [5.0] * 120
+        assert waited == [5.0]
+        assert [(body["text"], body["presence"]) for body in delivered] == [("Done.", "computer")]
+
+    def should_send_although_a_tmux_client_used_the_pane_after_the_reply(
+            self, notify, spawned, delivered, monkeypatch):
+        monkeypatch.setenv("TMUX_PANE", PANE)
+        monkeypatch.setattr(notify, "tmux_output", lambda *arguments: "%4\t1\t4102444800\n")
+        _hook(notify, "Stop", last_assistant_message="Done.")
+
+        notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None)
+
         assert [body["text"] for body in delivered] == ["Done."]
 
     def should_stop_waiting_as_soon_as_a_prompt_cancels_the_ping(self, notify, spawned, delivered):
@@ -275,36 +256,14 @@ class TestAnswerPing:
         assert [(body["text"], body["kind"]) for body in delivered] == [(notify.FINISHED_FALLBACK, "answer")]
 
     @pytest.mark.parametrize("origin", ["", "user", "automation-x", "Automation"])
-    def should_keep_the_first_sentence_ping_for_any_other_origin(
+    def should_send_the_whole_reply_for_any_other_origin_too(
             self, notify, spawned, delivered, monkeypatch, origin):
         monkeypatch.setattr(notify, "window_marks", lambda: notify.WindowMarks(origin))
         _hook(notify, "Stop", last_assistant_message="Done. Details follow.")
 
         notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None)
 
-        assert [(body["text"], body["kind"]) for body in delivered] == [("Done.", "finished")]
-
-    @pytest.mark.parametrize("kind", ["computer", "phone", "away", "unknown"])
-    def should_send_at_the_first_poll_whoever_is_present(self, notify, spawned, delivered, from_telegram, kind):
-        _hook(notify, "Stop", last_assistant_message=self.REPLY)
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append, presence_reader=_reader(notify, kind))
-
-        assert waited == [5.0]
-        assert [body["kind"] for body in delivered] == ["answer"]
-
-    def should_send_although_a_tmux_client_is_using_the_pane(
-            self, notify, spawned, delivered, from_telegram, monkeypatch):
-        monkeypatch.setenv("TMUX_PANE", PANE)
-        _hook(notify, "Stop", last_assistant_message=self.REPLY)
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append, presence_reader=_reader(notify, "computer"),
-                    clients=lambda: [notify.TmuxClient(PANE, LONG_AGO, LONG_AFTER)])
-
-        assert waited == [5.0]
-        assert [body["kind"] for body in delivered] == ["answer"]
+        assert [(body["text"], body["kind"]) for body in delivered] == [("Done. Details follow.", "answer")]
 
     def should_send_nothing_for_a_token_that_a_newer_stop_replaced(self, notify, spawned, delivered, from_telegram):
         _hook(notify, "Stop", last_assistant_message="First answer.")
@@ -508,7 +467,7 @@ class TestOneShotWindow:
 
         _fire(notify, spawned)
 
-        assert [body["kind"] for body in delivered] == ["finished"]
+        assert [body["kind"] for body in delivered] == ["answer"]
         assert one_shot.events == []
 
     def should_not_close_a_window_while_background_agents_hold_the_answer(self, notify, spawned, one_shot):
@@ -676,147 +635,6 @@ class TestWindowMarks:
         assert notify.window_marks() == notify.WindowMarks()
 
 
-class TestPresenceTiming:
-    @pytest.mark.parametrize("kind", ["away", "unknown"])
-    def should_send_at_the_first_poll_when_nobody_is_at_a_web_terminal(self, notify, spawned, delivered, kind):
-        _hook(notify, "Stop", last_assistant_message="Done.")
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append, presence_reader=_reader(notify, kind))
-
-        assert waited == [5.0]
-        assert [body["text"] for body in delivered] == ["Done."]
-
-    def should_send_a_prompt_ping_at_the_first_poll_when_nobody_is_at_a_web_terminal(self, notify, spawned, delivered):
-        _ask(notify)
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append, presence_reader=_reader(notify, "away"))
-
-        assert waited == [5.0]
-        assert [body["kind"] for body in delivered] == ["prompt"]
-
-    @pytest.mark.parametrize("kind", ["computer", "phone"])
-    def should_keep_the_ten_minute_wait_while_someone_is_present(self, notify, spawned, delivered, kind):
-        _hook(notify, "Stop", last_assistant_message="Done.")
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append, presence_reader=_reader(notify, kind))
-
-        assert waited == [5.0] * 120
-        assert [body["text"] for body in delivered] == ["Done."]
-
-    def should_send_at_the_next_poll_when_the_last_person_leaves_during_the_wait(self, notify, spawned, delivered):
-        _hook(notify, "Stop", last_assistant_message="Done.")
-        states = iter(["computer", "computer", "phone", "away", "computer"])
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append,
-                    presence_reader=lambda: notify.presence.Presence(next(states)))
-
-        assert waited == [5.0] * 4
-        assert [body["text"] for body in delivered] == ["Done."]
-
-    def should_let_a_prompt_submit_cancel_a_ping_that_is_due_at_the_first_poll(self, notify, spawned, delivered):
-        _hook(notify, "Stop", last_assistant_message="Done.")
-
-        def submit_before_the_poll_ends(seconds):
-            _hook(notify, "UserPromptSubmit", prompt="next")
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=submit_before_the_poll_ends,
-                    presence_reader=_reader(notify, "away"))
-
-        assert delivered == []
-
-    def should_let_a_pane_in_use_cancel_a_ping_when_no_web_terminal_is_open(
-            self, notify, spawned, delivered, monkeypatch):
-        monkeypatch.setenv("TMUX_PANE", PANE)
-        _hook(notify, "Stop", last_assistant_message="Done.")
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None, presence_reader=_reader(notify, "away"),
-                    clients=lambda: [notify.TmuxClient(PANE, LONG_AGO, LONG_AFTER)])
-
-        assert delivered == []
-
-    def should_read_the_presence_folder_by_default(self, notify, spawned, delivered):
-        _hook(notify, "Stop", last_assistant_message="Done.")
-        token = _armed_token(spawned)
-        folder = notify.presence.PRESENCE_DIR
-        folder.mkdir(parents=True)
-        (folder / "terminal").write_text(f"{int(time.time())} phone\n")
-        waited = []
-
-        notify.fire(SESSION, token, sleep=waited.append)
-
-        assert waited == [5.0] * 120
-        assert [body["text"] for body in delivered] == ["Done."]
-
-    def should_send_at_the_first_poll_by_default_when_the_presence_folder_is_missing(
-            self, notify, spawned, delivered):
-        _hook(notify, "Stop", last_assistant_message="Done.")
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append)
-
-        assert waited == [5.0]
-
-
-class TestSeenPane:
-    def should_not_ping_when_a_client_showing_the_pane_was_used_after_the_reply(
-            self, notify, spawned, delivered, monkeypatch):
-        monkeypatch.setenv("TMUX_PANE", PANE)
-        _hook(notify, "Stop", last_assistant_message="Done.")
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append,
-                    clients=lambda: [notify.TmuxClient(PANE, LONG_AGO, LONG_AFTER)])
-
-        assert waited == [5.0]
-        assert delivered == []
-        assert not notify.state_file(SESSION, "pending").exists()
-
-    @pytest.mark.parametrize("pane, created, activity", [
-        (PANE, LONG_AGO - timedelta(days=1), LONG_AGO),
-        ("%9", LONG_AGO, LONG_AFTER),
-        (PANE, LONG_AFTER, LONG_AFTER),
-    ], ids=["used-before-the-reply", "other-pane-used", "only-attached-after-the-reply"])
-    def should_ping_when_no_client_used_the_pane_after_the_reply(
-            self, notify, spawned, delivered, monkeypatch, at_a_computer, pane, created, activity):
-        monkeypatch.setenv("TMUX_PANE", PANE)
-        _hook(notify, "Stop", last_assistant_message="Done.")
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None, presence_reader=at_a_computer,
-                    clients=lambda: [notify.TmuxClient(pane, created, activity)])
-
-        assert [body["text"] for body in delivered] == ["Done."]
-
-    def should_not_ask_tmux_outside_a_tmux_pane(self, notify, spawned, delivered):
-        _hook(notify, "Stop", last_assistant_message="Done.")
-        asked = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None,
-                    clients=lambda: asked.append(True) or [])
-
-        assert asked == []
-        assert [body["text"] for body in delivered] == ["Done."]
-
-    def should_parse_each_client_and_skip_malformed_lines(self, notify):
-        listing = "%4\t1793727500\t1793727602\n%1\t1793727600\t1793727600\nno-tab-here\n%2\t\t\n%3\t1793727600\n"
-
-        assert notify.parse_clients(listing) == [
-            notify.TmuxClient("%4", datetime.fromtimestamp(1793727500, UTC), datetime.fromtimestamp(1793727602, UTC)),
-            notify.TmuxClient("%1", datetime.fromtimestamp(1793727600, UTC), datetime.fromtimestamp(1793727600, UTC)),
-        ]
-
-    def should_see_no_clients_when_tmux_cannot_run(self, notify, monkeypatch):
-        def missing_tmux(*args, **kwargs):
-            raise FileNotFoundError("tmux")
-
-        monkeypatch.setattr(notify.subprocess, "run", missing_tmux)
-
-        assert notify.tmux_clients() == []
-
-
 def _ask(notify, agent=None):
     _hook(notify, "PermissionRequest", tool_name="AskUserQuestion", tool_input=QUESTION, **_from(agent))
     _hook(notify, "Notification", notification_type="permission_prompt", message="Claude needs your input")
@@ -845,26 +663,6 @@ class TestPromptPing:
         notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None)
 
         assert [body["kind"] for body in delivered] == ["prompt"]
-
-    def should_wait_ten_minutes_in_short_polls_before_sending_while_someone_is_at_a_computer(
-            self, notify, spawned, delivered, at_a_computer):
-        _ask(notify)
-        waited = []
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=waited.append, presence_reader=at_a_computer)
-
-        assert waited == [5.0] * 120
-        assert [body["text"] for body in delivered] == ["Asks: Tea or coffee?"]
-
-    def should_not_ping_when_a_client_showing_the_pane_was_used_after_the_prompt(
-            self, notify, spawned, delivered, monkeypatch):
-        monkeypatch.setenv("TMUX_PANE", PANE)
-        _ask(notify)
-
-        notify.fire(SESSION, _armed_token(spawned), sleep=lambda seconds: None,
-                    clients=lambda: [notify.TmuxClient(PANE, LONG_AGO, LONG_AFTER)])
-
-        assert delivered == []
 
     @pytest.mark.parametrize("event_name", ["PostToolUse", "PostToolUseFailure"])
     @pytest.mark.parametrize("agent", [None, SUBAGENT], ids=["main", "subagent"])
