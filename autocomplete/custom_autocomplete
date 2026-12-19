@@ -872,7 +872,7 @@ complete -o default -F _audiomerge audiomerge
 complete -o default -F _complete_help_subcommands backup_restore_util
 complete -F _complete_help_subcommands bot-schedule fleet tmux-agent wt-status
 complete -o default -F _complete_script_words demo
-complete -F _complete_script_words capxrun claude-plugin-update gup leorun lmtrun ref-pin tmux-overview
+complete -F _complete_script_words capxrun claude-plugin-update exnd gup leorun lmtrun ref-pin tmux-overview
 complete -F _docker_script docker-debug docker-exec docker-inspect
 complete -W --force webterminalupdate
 complete -F _external_disks flash_disk_with_zeros

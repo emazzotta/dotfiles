@@ -1,0 +1,262 @@
+#!/bin/bash
+set -euo pipefail
+
+# shellcheck source=prettyprint
+source "$(dirname "${BASH_SOURCE[0]}")/prettyprint"
+
+show_usage() {
+    cat <<EOF
+Usage: exnd [<query>...|off|-l|--list|-h|--help]
+
+Select or clear the Tailscale exit node on the active tailnet.
+
+  exnd            Pick an exit node interactively (lists when non-interactive)
+  exnd <query>    Match <query> against available exit nodes (substring, case-insensitive)
+  exnd off        Clear the active exit node
+  -l, --list      List available exit nodes and mark the active one
+  -h, --help      Show this help
+EOF
+}
+
+require_commands() {
+    local cmd
+    for cmd in "$@"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            error "Required command not found: $cmd"
+            return 1
+        fi
+    done
+}
+
+extract_exit_nodes() {
+    jq -r '
+        [
+            (.Peer // {}) | to_entries[].value
+            | select(.ExitNodeOption == true or .ExitNode == true)
+            | {
+                name: (((.DNSName // "") | split(".")[0] // "") as $d
+                       | if $d != "" then $d else (.HostName // "") end),
+                active: (.ExitNode == true),
+                online: (.Online != false)
+              }
+            | select(.name != "")
+        ]
+        | sort_by(.name)
+        | .[]
+        | "\(.name)\t\(.active)\t\(.online)"
+    '
+}
+
+load_exit_nodes() {
+    require_commands tailscale jq || return 1
+    local json state
+    if ! json=$(tailscale status --json 2>/dev/null) || [ -z "$json" ]; then
+        error "Could not read Tailscale status"
+        return 1
+    fi
+    state=$(printf '%s' "$json" | jq -r '.BackendState // empty' 2>/dev/null || true)
+    if [ "$state" != "Running" ]; then
+        error "Tailscale is not connected (state: ${state:-unknown})"
+        return 1
+    fi
+    printf '%s' "$json" | extract_exit_nodes
+}
+
+complete_next_word() {
+    [ $# -eq 0 ] || return 0
+    command -v tailscale >/dev/null 2>&1 || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+
+    local json state
+    json=$(tailscale status --json 2>/dev/null) || return 0
+    state=$(printf '%s' "$json" | jq -r '.BackendState // empty' 2>/dev/null) || return 0
+    [ "$state" = "Running" ] || return 0
+
+    printf 'off\n'
+    printf '%s' "$json" | extract_exit_nodes 2>/dev/null | cut -f1
+}
+
+active_node_from_rows() {
+    printf '%s\n' "$1" | awk -F'\t' '$2 == "true" { print $1; exit }'
+}
+
+print_names_stderr() {
+    local name
+    while IFS=$'\t' read -r name _; do
+        if [ -n "$name" ]; then
+            printf '  %s\n' "$name" >&2
+        fi
+    done <<< "$1"
+}
+
+print_list() {
+    local rows="$1" name active online suffix
+    if [ -z "$rows" ]; then
+        info "No exit nodes available on the active tailnet"
+        return 0
+    fi
+    while IFS=$'\t' read -r name active online; do
+        [ -n "$name" ] || continue
+        suffix=""
+        if [ "$online" != "true" ]; then
+            suffix=" (offline)"
+        fi
+        if [ "$active" = "true" ]; then
+            printf '%s* %s%s%s\n' "$GREEN" "$name" "$suffix" "$RESET"
+        else
+            printf '  %s%s\n' "$name" "$suffix"
+        fi
+    done <<< "$rows"
+}
+
+apply_node() {
+    if [ "$1" = "off" ]; then
+        tailscale set --exit-node=
+        info "Exit node cleared"
+    else
+        tailscale set --exit-node="$1"
+        success "Exit node set: $1"
+    fi
+}
+
+format_menu() {
+    local rows="$1" include_off="$2" active_node="$3"
+    local name active online tags
+
+    if [ "$include_off" = "true" ] && [ -n "$active_node" ]; then
+        printf 'off  [clear exit node]\n'
+    fi
+
+    while IFS=$'\t' read -r name active online; do
+        [ -n "$name" ] || continue
+        tags=""
+        if [ "$active" = "true" ] && [ "$online" != "true" ]; then
+            tags="  [active, offline]"
+        elif [ "$active" = "true" ]; then
+            tags="  [active]"
+        elif [ "$online" != "true" ]; then
+            tags="  [offline]"
+        fi
+        printf '%s%s\n' "$name" "$tags"
+    done <<< "$rows"
+
+    if [ "$include_off" = "true" ] && [ -z "$active_node" ]; then
+        printf 'off  [clear exit node]\n'
+    fi
+}
+
+pick_from_rows() {
+    local header="$1" include_off="$2" rows="$3" active_node="${4:-}"
+    local menu picked
+    menu=$(format_menu "$rows" "$include_off" "$active_node")
+    if ! picked=$(printf '%s\n' "$menu" | picker --header "$header") || [ -z "$picked" ]; then
+        return 0
+    fi
+    apply_node "${picked%% *}"
+}
+
+filter_rows() {
+    local rows="$1" terms="" term
+    shift
+    for term in "$@"; do
+        terms="${terms}${term}"$'\037'
+    done
+
+    printf '%s\n' "$rows" | awk -F'\t' -v terms="$terms" -v single="$#" '
+        BEGIN {
+            n = split(terms, raw, "\037")
+            for (i = 1; i <= n; i++) if (raw[i] != "") q[++count] = tolower(raw[i])
+        }
+        $1 != "" {
+            name_lc = tolower($1)
+            if (single == 1 && name_lc == q[1]) exact = $0
+            ok = 1
+            for (i = 1; i <= count; i++) if (index(name_lc, q[i]) == 0) { ok = 0; break }
+            if (ok) matches[++m] = $0
+        }
+        END {
+            if (exact != "") print exact
+            else for (i = 1; i <= m; i++) print matches[i]
+        }
+    '
+}
+
+select_by_query() {
+    local rows="$1" query matched count active_node
+    shift
+    query="$*"
+
+    if [ -z "$rows" ]; then
+        error "No exit nodes available on the active tailnet"
+        return 1
+    fi
+
+    matched=$(filter_rows "$rows" "$@")
+    if [ -z "$matched" ]; then
+        error "No exit node matching '$query'"
+        print_names_stderr "$rows"
+        return 1
+    fi
+
+    count=$(printf '%s\n' "$matched" | wc -l | tr -d ' ')
+    if [ "$count" -eq 1 ]; then
+        apply_node "${matched%%$'\t'*}"
+        return 0
+    fi
+
+    if [ -t 0 ] && [ -t 1 ] && command -v picker >/dev/null 2>&1; then
+        active_node=$(active_node_from_rows "$rows")
+        pick_from_rows "Multiple exit nodes match '$query':" false "$matched" "$active_node"
+        return $?
+    fi
+
+    error "Multiple exit nodes match '$query':"
+    print_names_stderr "$matched"
+    return 1
+}
+
+main() {
+    case "${1:-}" in
+        -h|--help)  show_usage; return 0 ;;
+        --complete) shift; complete_next_word "$@"; return 0 ;;
+        -l|--list)
+            local rows
+            rows=$(load_exit_nodes) || return 1
+            print_list "$rows"
+            return 0
+            ;;
+        off)
+            if [ $# -gt 1 ]; then
+                error "Unexpected arguments after 'off': ${*:2}"
+                return 2
+            fi
+            require_commands tailscale || return 1
+            apply_node "off"
+            return 0
+            ;;
+        -*)
+            error "Unknown option: $1"
+            show_usage >&2
+            return 2
+            ;;
+    esac
+
+    local rows active_node
+    rows=$(load_exit_nodes) || return 1
+
+    if [ $# -eq 0 ]; then
+        if [ -n "$rows" ] && [ -t 0 ] && [ -t 1 ] && command -v picker >/dev/null 2>&1; then
+            active_node=$(active_node_from_rows "$rows")
+            pick_from_rows "Exit node (current: ${active_node:-none}):" true "$rows" "$active_node"
+            return $?
+        fi
+        print_list "$rows"
+        return 0
+    fi
+
+    select_by_query "$rows" "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
