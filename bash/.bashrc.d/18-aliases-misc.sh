@@ -108,3 +108,4 @@ alias vskill='yes | killprocess "vsls-agent";yes | killprocess "Code Helper (Ren
 alias telegram_deleter='av && $PRIVATE_PROJECTS/telegram-deleter/src/telegram_deleter.sh && dv'
 alias judocuftp='lftp -e "open sftp://judocu"'
 alias oc='$OPENCODE_PATH && make opencode'
+alias obspanel='"$OPENCODE_PATH/obs/panel"'
