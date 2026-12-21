@@ -897,6 +897,16 @@ class TestBuildVolumeArgs:
         assert f"{pwd / 'file1.txt'}:/workspace/code/file1.txt" in mounts
         assert f"{pwd / 'file2.txt'}:/workspace/code/file2.txt" in mounts
 
+    @pytest.mark.parametrize("files", [[], ["notes.txt"]], ids=["no-files", "files-only"])
+    def should_refuse_the_home_folder_as_the_project(self, cl, monkeypatch, tmp_path, capsys, files):
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        with pytest.raises(SystemExit) as ended:
+            cl.build_volume_args(files, [], tmp_path)
+
+        assert ended.value.code == 1
+        assert "Refusing to mount home directory" in capsys.readouterr().err
+
     def should_include_full_pwd_mount_when_files_only(self, cl, tmp_path):
         pwd = tmp_path / "myproject"
         pwd.mkdir()
@@ -1259,6 +1269,17 @@ class TestMain:
         launched_from_home.launch("Desktop", "Desktop/Next", argv=[], exit_code=1)
 
         assert "Refusing to mount home directory" in capsys.readouterr().err
+
+    def should_lock_no_git_crypt_repository_when_it_refuses_the_home_folder(
+        self, cl, launched_from_home, mock_cl_run
+    ):
+        for marker in (".git", ".git-crypt"):
+            (launched_from_home.home / "secrets" / marker).mkdir(parents=True)
+
+        with patch.object(cl.shutil, "which", return_value="/usr/bin/git-crypt"):
+            launched_from_home.launch(argv=[], exit_code=1)
+
+        assert ["git-crypt", "lock"] not in [command[:2] for command in mock_cl_run]
 
     def should_lock_no_repository_below_the_home_folder_for_a_plain_convert(self, launched_from_home, mock_cl_run):
         repository = launched_from_home.home / "notes"

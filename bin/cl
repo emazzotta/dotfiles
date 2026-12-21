@@ -992,6 +992,12 @@ def build_agy_invocation(
     return "agy", [*permission_args, *resume_args, *claude_args]
 
 
+def refuse_home_as_project(paths: list[Path], pwd: Path) -> None:
+    if not paths and is_home_dir(pwd):
+        print("Error: Refusing to mount home directory - run from a project directory", file=sys.stderr)
+        sys.exit(1)
+
+
 def build_volume_args(
     files: list[str],
     paths: list[Path],
@@ -1000,10 +1006,8 @@ def build_volume_args(
     ignores: list | None = None,
 ) -> list[str]:
     ignores = ignores or []
+    refuse_home_as_project(paths, pwd)
     if not files and not paths:
-        if is_home_dir(pwd):
-            print("Error: Refusing to mount home directory - run from a project directory", file=sys.stderr)
-            sys.exit(1)
         if git_ignore_mount:
             if not (pwd / ".git").is_dir() or not (pwd / ".gitignore").is_file():
                 print(f"Error: --git-ignore-mount requires .git and .gitignore in {pwd}", file=sys.stderr)
@@ -1020,9 +1024,6 @@ def build_volume_args(
 
     volume_args: list[str] = []
     if files and not paths:
-        if is_home_dir(pwd):
-            print("Error: Refusing to mount home directory - run from a project directory", file=sys.stderr)
-            sys.exit(1)
         volume_args.extend(["-v", f"{pwd}:/workspace/code/{pwd.name}"])
     for path in paths:
         if is_home_dir(path):
@@ -1565,6 +1566,8 @@ def main() -> None:
     _profile("claude-sync check")
 
     without_project = converts_from_home_to_desktop(args, pwd)
+    if not without_project:
+        refuse_home_as_project(args.paths, pwd)
     lock_targets = [] if without_project else args.paths or [pwd]
     locked_roots = _lock_git_crypt_roots(lock_targets)
     _profile("git-crypt lock (targets)")
