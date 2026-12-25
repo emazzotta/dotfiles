@@ -61,6 +61,11 @@ class TestHostsLookup:
         assert "ci-macmini" in mod.HOSTS
         assert len(mod.HOSTS["ci-macmini"]) >= 1
 
+    def test_should_add_the_private_names_from_the_environment(self, mod, monkeypatch):
+        monkeypatch.setenv("HOST_RESOLVER_ALIASES_CI_MACMINI", "first.local second.local")
+
+        assert mod.known_hostnames("ci-macmini")[-2:] == ("first.local", "second.local")
+
     def test_unknown_host_falls_back_to_literal(self, mod):
         hostnames = mod.HOSTS.get("unknown-host-xyz", ("unknown-host-xyz",))
         assert hostnames == ("unknown-host-xyz",)

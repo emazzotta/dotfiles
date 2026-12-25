@@ -15,6 +15,6 @@ alias dgui='docker run --rm -d -p 9000:9000 -v /var/run/docker.sock:/var/run/doc
 alias docker_prune='docker system prune -a -f --volumes'
 
 ### CONTAINERS ###
-alias postgresrun='docker run -p 0.0.0.0:5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_USER=postgres -e POSTGRES_DB=postgres -d postgres'
+alias postgresrun='docker run -p ${POSTGRES_BIND:-127.0.0.1}:5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_USER=postgres -e POSTGRES_DB=postgres -d postgres'
 alias matrix='docker run --platform linux/amd64 -it --rm --log-driver none --net none --read-only --cap-drop=ALL willh/cmatrix'
 alias cm='matrix'

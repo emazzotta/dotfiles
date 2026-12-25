@@ -79,10 +79,10 @@ def summarise(mod, *rows):
 class TestGitGallcontrib:
     def should_merge_a_dotted_handle_with_the_spaced_name(self, gallcontrib):
         result = summarise(gallcontrib,
-                           ("josef.blatman", "josef.blatman@svn-uuid", 16372),
-                           ("Josef Blatman", "josef.blatman@example.ag", 30))
+                           ("anton.birkner", "anton.birkner@svn-uuid", 16372),
+                           ("Anton Birkner", "anton.birkner@example.ag", 30))
 
-        assert result == {"Josef Blatman": 16402}
+        assert result == {"Anton Birkner": 16402}
 
     def should_merge_a_reordered_email_local_part(self, gallcontrib):
         result = summarise(gallcontrib,
@@ -93,10 +93,10 @@ class TestGitGallcontrib:
 
     def should_merge_a_spelling_that_has_no_separator(self, gallcontrib):
         result = summarise(gallcontrib,
-                           ("Andreas Ochsner", "andreas.ochsner@example.ag", 232),
-                           ("andreasochsner", "andreas.ochsner@example.ag", 342))
+                           ("Lukas Brenner", "lukas.brenner@example.ag", 232),
+                           ("lukasbrenner", "lukas.brenner@example.ag", 342))
 
-        assert result == {"Andreas Ochsner": 574}
+        assert result == {"Lukas Brenner": 574}
 
     def should_merge_across_a_generic_email_that_carries_no_name(self, gallcontrib):
         result = summarise(gallcontrib,
@@ -107,33 +107,33 @@ class TestGitGallcontrib:
 
     def should_ignore_a_middle_initial(self, gallcontrib):
         result = summarise(gallcontrib,
-                           ("Thomas K. Friedli", "thomas.k.friedli@bluewin.ch", 37),
-                           ("thomas.friedli", "thomas.friedli@example.ag", 4),
-                           ("Thomas Friedli", "thomas.friedli@example.local", 1))
+                           ("Peter M. Vogel", "peter.m.vogel@bluewin.ch", 37),
+                           ("peter.vogel", "peter.vogel@example.ag", 4),
+                           ("Peter Vogel", "peter.vogel@example.local", 1))
 
-        assert result == {"Thomas K. Friedli": 42}
+        assert result == {"Peter M. Vogel": 42}
 
     def should_fold_a_first_name_into_the_one_full_name_that_claims_it(self, gallcontrib):
         result = summarise(gallcontrib,
-                           ("Andreas Ochsner", "andreas.ochsner@example.ag", 232),
-                           ("andreas", "andreas@svn-uuid", 47))
+                           ("Lukas Brenner", "lukas.brenner@example.ag", 232),
+                           ("lukas", "lukas@svn-uuid", 47))
 
-        assert result == {"Andreas Ochsner": 279}
+        assert result == {"Lukas Brenner": 279}
 
     def should_leave_a_first_name_alone_when_several_full_names_claim_it(self, gallcontrib):
         result = summarise(gallcontrib,
-                           ("Andreas Ochsner", "andreas.ochsner@example.ag", 232),
-                           ("Andreas Meier", "andreas.meier@example.ag", 100),
-                           ("andreas", "andreas@svn-uuid", 47))
+                           ("Lukas Brenner", "lukas.brenner@example.ag", 232),
+                           ("Lukas Keller", "lukas.keller@example.ag", 100),
+                           ("lukas", "lukas@svn-uuid", 47))
 
-        assert result == {"Andreas Ochsner": 232, "Andreas Meier": 100, "andreas": 47}
+        assert result == {"Lukas Brenner": 232, "Lukas Keller": 100, "lukas": 47}
 
     def should_leave_a_first_name_alone_when_no_full_name_claims_it(self, gallcontrib):
         result = summarise(gallcontrib,
-                           ("Andreas Ochsner", "andreas.ochsner@example.ag", 232),
-                           ("Damian", "Damian@svn-uuid", 9))
+                           ("Lukas Brenner", "lukas.brenner@example.ag", 232),
+                           ("Florin", "Florin@svn-uuid", 9))
 
-        assert result == {"Andreas Ochsner": 232, "Damian": 9}
+        assert result == {"Lukas Brenner": 232, "Florin": 9}
 
     def should_not_fold_a_person_into_a_bot(self, gallcontrib):
         result = summarise(gallcontrib,
@@ -144,9 +144,9 @@ class TestGitGallcontrib:
 
     def should_reconstruct_a_display_name_from_a_dotted_handle(self, gallcontrib):
         result = summarise(gallcontrib,
-                           ("caroline.fuchsbausch", "caroline.fuchsbausch@svn-uuid", 194))
+                           ("miriam.quellenbach", "miriam.quellenbach@svn-uuid", 194))
 
-        assert result == {"Caroline Fuchsbausch": 194}
+        assert result == {"Miriam Quellenbach": 194}
 
     def should_keep_a_single_word_handle_verbatim(self, gallcontrib):
         result = summarise(gallcontrib, ("testaccount", "testaccount@svn-uuid", 2))
@@ -156,10 +156,10 @@ class TestGitGallcontrib:
     def should_prefer_the_human_written_spelling_over_the_most_frequent_one(self, gallcontrib):
         authors = gallcontrib.build_authors(tally(
             gallcontrib,
-            ("josef.blatman", "josef.blatman@svn-uuid", 16372),
-            ("Josef Blatman", "josef.blatman@example.ag", 30)))
+            ("anton.birkner", "anton.birkner@svn-uuid", 16372),
+            ("Anton Birkner", "anton.birkner@example.ag", 30)))
 
-        assert authors[0].name == "Josef Blatman"
+        assert authors[0].name == "Anton Birkner"
 
     @pytest.mark.parametrize("name,email", [
         pytest.param("GitLab CI", "ci@gitlab.example", id="ci_name"),
@@ -171,17 +171,17 @@ class TestGitGallcontrib:
         assert gallcontrib.is_bot(gallcontrib.Identity(name, email)) is True
 
     @pytest.mark.parametrize("name,email", [
-        pytest.param("Josef Blatman", "josef.blatman@example.ag", id="full_name"),
-        pytest.param("aaron.stampa", "aaron.stampa@uzh.ch", id="dotted_handle"),
+        pytest.param("Anton Birkner", "anton.birkner@example.ag", id="full_name"),
+        pytest.param("nora.lindt", "nora.lindt@uzh.ch", id="dotted_handle"),
     ])
     def should_classify_people_as_people(self, gallcontrib, name, email):
         assert gallcontrib.is_bot(gallcontrib.Identity(name, email)) is False
 
     def should_preserve_the_total_commit_count(self, gallcontrib):
-        rows = (("josef.blatman", "josef.blatman@svn-uuid", 16372),
-                ("Josef", "Josef@svn-uuid", 25),
+        rows = (("anton.birkner", "anton.birkner@svn-uuid", 16372),
+                ("Anton", "Anton@svn-uuid", 25),
                 ("GitLab CI", "ci@gitlab.example", 472),
-                ("Damian", "Damian@svn-uuid", 9))
+                ("Florin", "Florin@svn-uuid", 9))
 
         authors = gallcontrib.build_authors(tally(gallcontrib, *rows))
 
@@ -191,25 +191,25 @@ class TestGitGallcontrib:
         authors = gallcontrib.build_authors(tally(
             gallcontrib,
             ("GitLab CI", "ci@gitlab.example", 472),
-            ("Josef Blatman", "josef.blatman@example.ag", 30)))
+            ("Anton Birkner", "anton.birkner@example.ag", 30)))
 
         gallcontrib.render(authors, False, gallcontrib.Palette())
 
         lines = [line for line in capsys.readouterr().out.splitlines() if line]
-        assert lines == ["People (1)", " 30 Josef Blatman",
+        assert lines == ["People (1)", " 30 Anton Birkner",
                          "Bots & services (1)", "472 GitLab CI"]
 
     def should_list_the_raw_spellings_when_verbose(self, gallcontrib, capsys):
         authors = gallcontrib.build_authors(tally(
             gallcontrib,
-            ("josef.blatman", "josef.blatman@svn-uuid", 16372),
-            ("Josef Blatman", "josef.blatman@example.ag", 30)))
+            ("anton.birkner", "anton.birkner@svn-uuid", 16372),
+            ("Anton Birkner", "anton.birkner@example.ag", 30)))
 
         gallcontrib.render(authors, True, gallcontrib.Palette())
 
         output = capsys.readouterr().out
-        assert "josef.blatman <josef.blatman@svn-uuid>" in output
-        assert "Josef Blatman <josef.blatman@example.ag>" in output
+        assert "anton.birkner <anton.birkner@svn-uuid>" in output
+        assert "Anton Birkner <anton.birkner@example.ag>" in output
 
     def should_exit_with_an_error_when_the_directory_is_missing(self, run_cli, tmp_path):
         result = run_cli("git_gallcontrib", [str(tmp_path / "absent")])
@@ -230,16 +230,16 @@ class TestGitGallcontrib:
         repo = tmp_path / "repo"
         repo.mkdir()
         _git(repo, "init")
-        _commit(repo, "josef.blatman", "josef.blatman@svn-uuid")
-        _commit(repo, "Josef Blatman", "josef.blatman@example.ag")
-        _commit(repo, "Josef", "Josef@svn-uuid")
+        _commit(repo, "anton.birkner", "anton.birkner@svn-uuid")
+        _commit(repo, "Anton Birkner", "anton.birkner@example.ag")
+        _commit(repo, "Anton", "Anton@svn-uuid")
 
 
         result = run_cli("git_gallcontrib", [str(repo)])
 
         assert result.returncode == 0
         assert result.stdout.splitlines() == [
-            "People (1)", "3 Josef Blatman", "", "Repositories (1)", "3 repo"]
+            "People (1)", "3 Anton Birkner", "", "Repositories (1)", "3 repo"]
 
 
 def _git(repo, *args):

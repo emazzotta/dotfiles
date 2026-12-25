@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import platform
 import queue
 import subprocess
@@ -88,9 +89,15 @@ def fetch_first_reachable(hostnames: tuple[str, ...], timeout_ms: float, dns_ser
     return next((ip for ip in enforce_timeout(results, len(hostnames), timeout_ms) if ip), None)
 
 
+def known_hostnames(short_name: str) -> tuple[str, ...]:
+    """The built-in names, plus private ones from HOST_RESOLVER_ALIASES_<SHORT_NAME>."""
+    variable = "HOST_RESOLVER_ALIASES_" + short_name.upper().replace("-", "_")
+    return HOSTS.get(short_name, (short_name,)) + tuple(os.environ.get(variable, "").split())
+
+
 def resolve_hosts(short_name: str, timeout_ms: float, fallback_ip: str | None = None,
                    dns_server: str | None = None, silent: bool = False) -> str:
-    hostnames = HOSTS.get(short_name, (short_name,))
+    hostnames = known_hostnames(short_name)
     if ip := fetch_first_reachable(hostnames, timeout_ms, dns_server, silent):
         return ip
     fallback_ip = fallback_ip or "127.0.0.1"

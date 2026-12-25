@@ -216,7 +216,7 @@ def group_is_bot(group: Sequence[Identity]) -> bool:
 
 
 def fold_name_fragments(groups: Sequence[Sequence[Identity]]) -> List[List[Identity]]:
-    """Attach single-token spellings such as `andreas` to the one full name that
+    """Attach single-token spellings such as `lukas` to the one full name that
     claims that token; ambiguous or unclaimed fragments stay on their own."""
     named = [group for group in groups if full_name_tokens(group)]
     folded = [list(group) for group in named]

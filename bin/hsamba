@@ -1,9 +1,23 @@
 #!/bin/bash
+# Shares ~/samba over SMB on one address, without guest access.
+# HSAMBA_BIND picks the address (default: en0), HSAMBA_PASSWORD keeps a fixed password.
 
-set -e
+set -euo pipefail
 
-docker run --rm -it --name home-samba -p 4139:139 -p 4445:445 \
+bind="${HSAMBA_BIND:-$(ipconfig getifaddr en0 2>/dev/null || true)}"
+if [[ -z "$bind" ]]; then
+    echo "No address on en0: set HSAMBA_BIND to the address to share on" >&2
+    exit 1
+fi
+password="${HSAMBA_PASSWORD:-$(openssl rand -hex 8)}"
+
+docker run --rm -it --name home-samba -p "${bind}:4139:139" -p "${bind}:4445:445" \
     -v "$HOME/samba":/mount \
     -d dperson/samba \
-    -u "admin;admin" \
-    -s "mac-home-samba;/mount;yes;no;yes;all;none;admin"
+    -u "admin;${password}" \
+    -s "mac-home-samba;/mount;yes;no;no;all;none;admin"
+
+echo "Share: smb://admin@${bind}:4445/mac-home-samba"
+if [[ -z "${HSAMBA_PASSWORD:-}" ]]; then
+    echo "Password: ${password}"
+fi

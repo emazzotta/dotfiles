@@ -18,6 +18,7 @@ node_modules
 *.enc
 
 Cache-Management.ps1
+powershell/.config/powershell/modules/Private.ps1
 
 vim/.vim_runtime/my_plugins/
 

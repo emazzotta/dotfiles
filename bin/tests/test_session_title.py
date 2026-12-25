@@ -74,7 +74,7 @@ class TestTranscriptScan:
 
 class TestClean:
     @pytest.mark.parametrize("raw,expected", [
-        ("Rechnungstag f\u00fcr Saskia", "Rechnungstag f\u00fcr Saskia"),
+        ("Rechnungstag f\u00fcr Nadine", "Rechnungstag f\u00fcr Nadine"),
         ("two\nlines\tand  gaps", "two lines and gaps"),
         ("bidi \u202eevil\u202c and zero\u200bwidth", "bidi evil and zerowidth"),
         ("bell\x07 and escape\x1b[31m", "bell and escape[31m"),
