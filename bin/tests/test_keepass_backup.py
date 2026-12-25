@@ -2,6 +2,10 @@ import re
 
 import pytest
 
+from bin.tests.conftest import BIN_DIR, marker_mocks
+
+FUNCTIONS_FILE = BIN_DIR.parent / "bash" / ".bashrc.d" / "20-functions.sh"
+
 
 @pytest.fixture
 def backup(run_cli, tmp_path):
@@ -138,3 +142,27 @@ def should_reject_bad_arguments(backup, tmp_path, args):
 
     assert result.returncode == 2
     assert names(backup.target) == []
+
+
+@pytest.mark.parametrize("missing", ["backup folder", "sources"])
+def should_warn_and_let_the_other_superocd_backups_run(run_script, create_mock_bin, tmp_path, missing):
+    for name, body in marker_mocks(
+        tmp_path, "kill_unwanted_processes", "rm_launch_items", "gsheet_backup", "notion_backup"
+    ).items():
+        create_mock_bin(name, body)
+    create_mock_bin("envify", ":")
+    database = make_file(tmp_path / "db.kdbx")
+    script = tmp_path / "finish.sh"
+    script.write_text(f'source "{FUNCTIONS_FILE}"\n_superocd_mac_finish\n')
+
+    result = run_script(script, env_extra={
+        "CUSTOM_BIN_DIR": str(BIN_DIR),
+        "GDRIVEDIR": str(tmp_path),
+        "GSHEET_BACKUP_SHEET_ID": "sheet",
+        "KEEPASS_BACKUP_DIR": str(tmp_path / "unmounted" if missing == "backup folder" else tmp_path),
+        "KEEPASS_BACKUP_SOURCES": str(tmp_path / "gone.kdbx" if missing == "sources" else database),
+    })
+
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: the KeePass backup failed" in result.stderr
+    assert (tmp_path / "calls").read_text().split()[-2:] == ["gsheet_backup", "notion_backup"]

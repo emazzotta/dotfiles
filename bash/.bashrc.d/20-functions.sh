@@ -187,7 +187,7 @@ _superocd_mac_finish() {
     source envify MAC_SUDO_PW GOOGLE_DOCUMENTS_API_KEY NOTION_API_KEY PASSWORD_ZIPS GSHEET_BACKUP_SHEET_ID && \
     kill_unwanted_processes && \
     rm_launch_items && \
-    keepass_backup && \
+    { keepass_backup || echo "WARNING: the KeePass backup failed, the other backups go on" >&2; } && \
     gsheet_backup -e "$GSHEET_BACKUP_SHEET_ID" "$GDRIVEDIR/Dokumente/Docs/Automated_Backups" && \
     notion_backup "$GDRIVEDIR/Dokumente/Docs/Automated_Backups"
 }
