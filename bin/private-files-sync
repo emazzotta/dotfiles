@@ -17,8 +17,9 @@ usage() {
 Usage: private-files-sync [-h|--help]
 
 Stores each private file that changed since the last run in keyguard, one
-Touch ID per changed file. The first run reads the stored copies once to
-compare. Silent when nothing changed. superocd runs it.
+Touch ID per changed file. A file without a record is first compared with its
+stored copy, or stored if there is none. Silent when nothing changed.
+superocd runs it.
 
 USAGE
     pf_list | sed 's/^\([^|]*\)|\(.*\)/  \1  \2/'
@@ -60,19 +61,19 @@ trimmed() {
     printf '%s' "${text%"${text##*[![:space:]]}"}"
 }
 
-# Without a record nothing says that a file equals its copy, so ask keyguard once.
-compare_unrecorded() {
+unreadable() {
+    error "private-files-sync: could not read the keyguard copies, the next run tries again"
+    return 1
+}
+
+compare_copies() {
     local entry name path names=() failed=0
     for entry in "$@"; do
         names+=("${entry%%|*}")
     done
-    info "private-files-sync: first run for ${names[*]}, comparing with the keyguard copies"
     unset "${names[@]}"
     # shellcheck source=/dev/null
-    if ! source envify "${names[@]}" 2>/dev/null; then
-        error "private-files-sync: could not read the keyguard copies, the next run tries again"
-        return 1
-    fi
+    source envify "${names[@]}" 2>/dev/null || { unreadable; return 1; }
     for entry in "$@"; do
         name=${entry%%|*}
         path=${entry#*|}
@@ -82,6 +83,27 @@ compare_unrecorded() {
             store "$name" "$path" "$(file_hash "$path")" || failed=1
         fi
     done
+    return "$failed"
+}
+
+# Without a record nothing says that a file equals its copy, so ask keyguard once.
+# One name without a copy fails a whole read, so the list of names comes first.
+compare_unrecorded() {
+    local entry name path listed copied=() failed=0
+    info "private-files-sync: first run for $(printf '%s\n' "$@" | cut -d'|' -f1 | paste -sd' ' -), checking the keyguard copies"
+    listed="$(envify --list 2>/dev/null)" || { unreadable; return 1; }
+    for entry in "$@"; do
+        name=${entry%%|*}
+        path=${entry#*|}
+        if grep -qxF "$name" <<<"$listed"; then
+            copied+=("$entry")
+        else
+            store "$name" "$path" "$(file_hash "$path")" || failed=1
+        fi
+    done
+    if [[ ${#copied[@]} -gt 0 ]]; then
+        compare_copies "${copied[@]}" || failed=1
+    fi
     return "$failed"
 }
 

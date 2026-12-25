@@ -9,7 +9,8 @@ pf_list() {
         PRIVATE_SSH_CONFIG "$HOME/.ssh/config.d/50-private.conf" \
         PRIVATE_RESOLVER_LEONARDO "${PRIVATE_RESOLVER_DIR:-/etc/resolver}/leonardo.local" \
         PRIVATE_KRB5_CONF "$HOME/.krb5.conf" \
-        PRIVATE_POWERSHELL "${DOTFILESPATH:-$HOME/dotfiles}/powershell/.config/powershell/modules/Private.ps1"
+        PRIVATE_POWERSHELL "${DOTFILESPATH:-$HOME/dotfiles}/powershell/.config/powershell/modules/Private.ps1" \
+        PRIVATE_DOTFILES_ENV "${DOTFILESPATH:-$HOME/dotfiles}/.env"
 }
 
 pf_restore_file() {
