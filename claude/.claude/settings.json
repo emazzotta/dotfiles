@@ -66,7 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question"
+            "command": "f=~/.claude/web-terminal/claude-question; [ ! -x $f ] || exec $f"
           }
         ]
       }
@@ -88,7 +88,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question"
+            "command": "f=~/.claude/web-terminal/claude-question; [ ! -x $f ] || exec $f"
           }
         ]
       }
@@ -117,7 +117,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question"
+            "command": "f=~/.claude/web-terminal/claude-question; [ ! -x $f ] || exec $f"
           }
         ]
       }
@@ -146,7 +146,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question"
+            "command": "f=~/.claude/web-terminal/claude-question; [ ! -x $f ] || exec $f"
           }
         ]
       }
@@ -183,7 +183,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question",
+            "command": "f=~/.claude/web-terminal/claude-question; [ ! -x $f ] || exec $f",
             "timeout": 600
           }
         ]
@@ -202,7 +202,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question"
+            "command": "f=~/.claude/web-terminal/claude-question; [ ! -x $f ] || exec $f"
           }
         ]
       }
@@ -222,7 +222,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/opencode/dotfiles/bin/claude-question"
+            "command": "f=~/.claude/web-terminal/claude-question; [ ! -x $f ] || exec $f"
           }
         ]
       }
