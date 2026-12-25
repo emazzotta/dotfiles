@@ -1,0 +1,160 @@
+#!/bin/bash
+# Pushes this Mac's CPU, memory, disk and temperature to a metrics server. It only makes outgoing
+# requests: node_exporter listens on the loopback address alone.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+# shellcheck source=shelllog.sh
+source "$SCRIPT_DIR/shelllog.sh"
+
+readonly LABEL=com.emazzotta.mac-metrics
+readonly PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+readonly TOKEN_NAME=MACBOOK_METRICS_PUSH_TOKEN
+readonly EXPORTER_ADDRESS=127.0.0.1:19100
+readonly PUSH_SECONDS=30
+readonly START_TRIES=10
+readonly SERIES='^node_(cpu_seconds_total\{|memory_(internal|purgeable|wired|compressed|total)_bytes |thermal_temperature_celsius\{|filesystem_(avail|size)_bytes\{.*mountpoint="/System/Volumes/Data")'
+DOMAIN="gui/$(id -u)"
+readonly DOMAIN
+
+usage() {
+    cat <<USAGE
+Usage: $(basename "$0") <command>
+
+Pushes this Mac's CPU, memory, disk and temperature every $PUSH_SECONDS s, as the LaunchAgent $LABEL.
+
+Commands:
+  {install,status,uninstall}
+    install URL   store the push token in the login keychain and start the agent, which pushes to URL (https)
+    status        push once now and show the result
+    uninstall     stop the agent and delete its token
+USAGE
+}
+
+die() {
+    error "$*"
+    exit 1
+}
+
+agent_loaded() {
+    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
+}
+
+read_token() {
+    security find-generic-password -s "$LABEL" -a "$TOKEN_NAME" -w 2>/dev/null
+}
+
+# security -i reads the command from stdin, so the token never shows in the process list.
+store_token() {
+    printf 'add-generic-password -U -s %s -a %s -w %s\n' "$LABEL" "$TOKEN_NAME" "$1" | security -i >/dev/null 2>&1
+    [ "$(read_token)" = "$1" ]
+}
+
+collect() {
+    curl -fsS --noproxy '*' -m 5 "http://$EXPORTER_ADDRESS/metrics" | grep -E "$SERIES"
+}
+
+push() {
+    local url="$1" token metrics
+    metrics=$(collect) || { error "node_exporter gives no metrics on $EXPORTER_ADDRESS"; return 1; }
+    token=$(read_token) || { error "no $TOKEN_NAME in the login keychain"; return 1; }
+    printf '%s\n' "$metrics" | curl -fsS --proto '=https' -m 15 -o /dev/null \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+        -H 'Content-Type: text/plain' --data-binary @- "$url"
+}
+
+serve() {
+    local url="$1" exporter
+    node_exporter --web.listen-address="$EXPORTER_ADDRESS" --web.disable-exporter-metrics \
+        --collector.disable-defaults --collector.cpu --collector.meminfo --collector.filesystem --collector.thermal &
+    exporter=$!
+    # shellcheck disable=SC2064
+    trap "kill $exporter 2>/dev/null; exit 0" TERM INT
+    while kill -0 "$exporter" 2>/dev/null; do
+        push "$url"
+        sleep "$PUSH_SECONDS" &
+        wait $!
+    done
+    die "node_exporter stopped"
+}
+
+# zsh -c reads .zshenv, which sets the PATH that launchd leaves out. launchd drops the output:
+# every push without a network would add a line, and status shows the current error.
+plist_xml() {
+    cat <<PLIST_XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/zsh</string><string>-c</string><string>exec "\$0" serve "\$1"</string><string>$SCRIPT_DIR/mac-metrics</string><string>$1</string></array>
+  <key>ProcessType</key><string>Background</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+PLIST_XML
+}
+
+installed_url() {
+    plutil -extract ProgramArguments.4 raw -o - "$PLIST" 2>/dev/null
+}
+
+status() {
+    local url tries=0
+    agent_loaded || die "$LABEL is not installed: mac-metrics install URL"
+    url=$(installed_url) || die "cannot read the push URL from $PLIST"
+    until collect >/dev/null 2>&1 || [ "$tries" -ge "$START_TRIES" ]; do
+        tries=$((tries + 1))
+        sleep 1
+    done
+    push "$url" || die "the push failed"
+    success "Pushed $(collect | wc -l | tr -d ' ') series. node_exporter listens on $EXPORTER_ADDRESS only."
+}
+
+install_agent() {
+    local url="$1" token
+    command -v node_exporter >/dev/null 2>&1 || die "node_exporter is missing: brew install node_exporter"
+    token=$("$SCRIPT_DIR/envify-as" "$TOKEN_NAME=$TOKEN_NAME") || die "could not load $TOKEN_NAME"
+    eval "$token"
+    store_token "${!TOKEN_NAME}" || die "the login keychain did not take the token"
+    unset token "$TOKEN_NAME"
+    mkdir -p "$(dirname "$PLIST")"
+    plist_xml "$url" >| "$PLIST"
+    plutil -lint -s "$PLIST" || die "plutil rejects $PLIST"
+    if agent_loaded; then
+        launchctl bootout "$DOMAIN/$LABEL"
+        while agent_loaded; do sleep 1; done
+    fi
+    launchctl bootstrap "$DOMAIN" "$PLIST" || die "launchd refused $PLIST"
+    status
+}
+
+uninstall() {
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+    security delete-generic-password -s "$LABEL" -a "$TOKEN_NAME" >/dev/null 2>&1
+    /bin/rm -f "$PLIST"
+    success "Removed $LABEL"
+}
+
+main() {
+    case "${1:-}" in
+        -h | --help) usage; return 0 ;;
+        status | uninstall) ;;
+        install | serve) [[ "${2:-}" =~ ^https://[A-Za-z0-9./_-]+$ ]] || { usage >&2; return 2; } ;;
+        *) usage >&2; return 2 ;;
+    esac
+    [ "$(uname -s)" = Darwin ] || die "mac-metrics runs on macOS only"
+    case "$1" in
+        install) install_agent "$2" ;;
+        status) status ;;
+        uninstall) uninstall ;;
+        serve) serve "$2" ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

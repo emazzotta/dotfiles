@@ -69,6 +69,7 @@ brew "mycli" # SQL Terminal Client
 brew "neofetch"
 brew "nmap"
 brew "node"
+brew "node_exporter" # mac-metrics reads this Mac's CPU, memory, disk and temperature from it
 brew "npm"
 brew "nsis"
 brew "nvm"
