@@ -1,0 +1,118 @@
+#!/bin/bash
+
+set -euo pipefail
+
+ENV_FILE="${DOTFILESPATH:-$HOME/dotfiles}/.env"
+DEFAULT_MAX_COPIES=10
+DATE_GLOB='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+TIME_GLOB='[0-9][0-9][0-9][0-9][0-9][0-9]'
+
+usage() {
+    cat <<USAGE
+Usage: $(basename "$0") [max_copies]
+
+Copy each password database into the backup folder under a timestamped name
+and keep the newest max_copies of each (default: $DEFAULT_MAX_COPIES).
+A source that is not there, such as one on an unmounted share, is skipped.
+
+Set in $ENV_FILE:
+  KEEPASS_BACKUP_DIR      existing folder that receives the copies
+  KEEPASS_BACKUP_SOURCES  files and folders to copy, separated by ':'
+
+  -h, --help  Show this help
+USAGE
+}
+
+fail() {
+    echo "keepass_backup: $*" >&2
+    exit 1
+}
+
+load_config() {
+    if [ -z "${KEEPASS_BACKUP_DIR:-}" ] || [ -z "${KEEPASS_BACKUP_SOURCES:-}" ]; then
+        if [ -f "$ENV_FILE" ]; then
+            # A line that fails in someone's .env must not stop the backup
+            set +eu
+            # shellcheck source=/dev/null
+            . "$ENV_FILE"
+            set -eu
+        fi
+    fi
+}
+
+split_name() {
+    local name="${1##*/}"
+    stem="$name"
+    extension=""
+    if [ ! -d "$1" ] && [[ "$name" == ?*.* ]]; then
+        stem="${name%.*}"
+        extension=".${name##*.}"
+    fi
+}
+
+require_distinct_names() {
+    local duplicates
+    duplicates=$(for source in "${sources[@]}"; do echo "${source##*/}"; done | sort | uniq -d)
+    if [ -n "$duplicates" ]; then
+        fail "two sources share the name $duplicates, their copies would replace each other"
+    fi
+}
+
+copy_source() {
+    partial="$KEEPASS_BACKUP_DIR/.partial_${1##*/}"
+    /bin/rm -rf "$partial"
+    /bin/cp -R "$1" "$partial"
+    /bin/mv "$partial" "$KEEPASS_BACKUP_DIR/${stem}_${timestamp}${extension}"
+}
+
+prune_copies() {
+    local copies index
+    # shellcheck disable=SC2206
+    copies=("$KEEPASS_BACKUP_DIR/$stem"_${DATE_GLOB}_${TIME_GLOB}"$extension")
+    for ((index = 0; index < ${#copies[@]} - max_copies; index++)); do
+        /bin/rm -rf "${copies[index]}"
+    done
+}
+
+main() {
+    case "${1:-}" in
+        -h|--help) usage; exit 0 ;;
+    esac
+    max_copies="${1:-$DEFAULT_MAX_COPIES}"
+    if [ $# -gt 1 ] || ! [[ "$max_copies" =~ ^[1-9][0-9]*$ ]]; then
+        usage >&2
+        exit 2
+    fi
+
+    load_config
+    if [ -z "${KEEPASS_BACKUP_DIR:-}" ] || [ -z "${KEEPASS_BACKUP_SOURCES:-}" ]; then
+        echo "keepass_backup: set KEEPASS_BACKUP_DIR and KEEPASS_BACKUP_SOURCES in $ENV_FILE to back up"
+        exit 0
+    fi
+    [ -d "$KEEPASS_BACKUP_DIR" ] || fail "backup folder does not exist: $KEEPASS_BACKUP_DIR"
+
+    IFS=: read -r -a sources <<< "$KEEPASS_BACKUP_SOURCES"
+    sources=("${sources[@]%/}")
+    require_distinct_names
+
+    timestamp=$(date +%Y%m%d_%H%M%S)
+    partial=""
+    trap '[ -z "$partial" ] || /bin/rm -rf "$partial"' EXIT
+    local copied=0
+    for source in "${sources[@]}"; do
+        if [ ! -e "$source" ]; then
+            echo "Skipped, not there: $source"
+            continue
+        fi
+        split_name "$source"
+        copy_source "$source"
+        prune_copies
+        copied=$((copied + 1))
+        echo "Backed up: ${source##*/}"
+    done
+    [ "$copied" -gt 0 ] || fail "none of the sources is there"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
