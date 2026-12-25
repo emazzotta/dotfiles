@@ -163,7 +163,7 @@ def should_restore_missing_and_empty_files_and_leave_the_others(mac, tmp_path):
     mac.files[KRB5].write_text("")
     mac.files[RESOLVER].write_text("edited here\n")
 
-    result = subprocess.run(["bash", "-c", 'set -e; source "$1/privatefileslib.sh"; pf_restore', "_", str(BIN_DIR)],
+    result = subprocess.run(["/bin/bash", "-c", 'set -e; source "$1/privatefileslib.sh"; pf_restore', "_", str(BIN_DIR)],
                             capture_output=True, text=True, env={**os.environ, **mac.env})
 
     assert result.returncode == 0, result.stderr
