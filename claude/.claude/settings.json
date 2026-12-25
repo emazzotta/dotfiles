@@ -232,7 +232,7 @@
   "enableWorkflows": false,
   "statusLine": {
     "type": "command",
-    "command": "~/dotfiles/bin/claude-statusline /opt/ccline/ccline"
+    "command": "f=~/.claude/web-terminal/claude-statusline; [ -x $f ] || f=; exec $f /opt/ccline/ccline"
   },
   "enabledPlugins": {
     "finance@synced": false,
