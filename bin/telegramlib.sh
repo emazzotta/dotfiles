@@ -3,7 +3,6 @@
 # Source as: source "$(dirname "${BASH_SOURCE[0]}")/telegramlib.sh"
 
 TELEGRAM_API="https://api.telegram.org"
-TELEGRAM_DEFAULT_CHAT="75804618"
 
 telegram_usage_guard() {
     local usage
@@ -14,29 +13,46 @@ telegram_usage_guard() {
     esac
 }
 
-telegram_load_bot_key() {
+# Takes each named setting from the environment, the dotfiles .env or envify.
+telegram_load() {
     if [[ -f "${DOTFILESPATH:-}/.env" ]]; then
         # shellcheck source=/dev/null
         source "${DOTFILESPATH}/.env"
     fi
-    if [[ -z "${TELEGRAM_FILE_BOT_KEY:-}" ]]; then
+    local name missing=()
+    for name in "$@"; do
+        [[ -n "${!name:-}" ]] || missing+=("$name")
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
         # shellcheck source=/dev/null
-        source envify TELEGRAM_FILE_BOT_KEY
+        source envify "${missing[@]}"
     fi
-    [[ -n "${TELEGRAM_FILE_BOT_KEY:-}" ]]
+    for name in "$@"; do
+        [[ -n "${!name:-}" ]] || return 1
+    done
+}
+
+# Sets TELEGRAM_URL from an optional bot key. Further names load in the same prompt.
+# shellcheck disable=SC2034
+telegram_url() {
+    local key="${1:-}"
+    shift
+    local needed=("$@")
+    [[ -n "$key" ]] || needed+=(TELEGRAM_FILE_BOT_KEY)
+    if [[ ${#needed[@]} -gt 0 ]] && ! telegram_load "${needed[@]}"; then
+        echo "No Telegram bot key or chat: pass them or store ${needed[*]}" >&2
+        return 1
+    fi
+    TELEGRAM_URL="${TELEGRAM_API}/bot${key:-$TELEGRAM_FILE_BOT_KEY}"
 }
 
 # Sets TELEGRAM_CHAT and TELEGRAM_URL for the sourcing script, from an optional chat and bot key.
 # shellcheck disable=SC2034
 telegram_target() {
-    local key="${2:-}"
-    TELEGRAM_CHAT="${1:-$TELEGRAM_DEFAULT_CHAT}"
-    if [[ -z "$key" ]]; then
-        if ! telegram_load_bot_key; then
-            echo "No Telegram bot key: pass one or store TELEGRAM_FILE_BOT_KEY" >&2
-            return 1
-        fi
-        key="$TELEGRAM_FILE_BOT_KEY"
+    if [[ -n "${1:-}" ]]; then
+        telegram_url "${2:-}" || return 1
+    else
+        telegram_url "${2:-}" TELEGRAM_DEFAULT_CHAT || return 1
     fi
-    TELEGRAM_URL="${TELEGRAM_API}/bot${key}"
+    TELEGRAM_CHAT="${1:-$TELEGRAM_DEFAULT_CHAT}"
 }

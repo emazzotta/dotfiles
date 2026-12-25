@@ -7,6 +7,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/telegramlib.sh"
 case "${1:-}" in
     -h|--help) echo "usage: $(basename "$0") [bot key]"; exit 0 ;;
 esac
-telegram_target "" "${1:-}" || exit 1
+telegram_url "${1:-}" || exit 1
 
 http --body "${TELEGRAM_URL}/getUpdates"

@@ -19,6 +19,9 @@ node_modules
 
 Cache-Management.ps1
 powershell/.config/powershell/modules/Private.ps1
+# Real files on the Mac now; ignored so a stale link cannot put them back.
+dns-resolver/leonardo.local
+kerberos/.krb5.conf
 
 vim/.vim_runtime/my_plugins/
 

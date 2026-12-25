@@ -162,11 +162,15 @@ function New-SSHSession {
 }
 
 function Connect-Devhost-VM {
+    if (-not $DevhostAddress) {
+        Write-Host "Set `$DevhostAddress in modules\Private.ps1" -ForegroundColor Red
+        return
+    }
     $DotfilesProfilePath = "\\Mac\Home\Projects\private\dotfiles\powershell\.config\powershell\Microsoft.PowerShell_profile.ps1"
     $CustomProfilePath = "C:\Users\Administrator\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
 
     $session = New-SSHSession -Params @{
-        HostName = "192.168.192.150"
+        HostName = $DevhostAddress
         UserName = "administrator"
         SSHTransport = $true
         Port = 2222

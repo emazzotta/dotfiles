@@ -17,7 +17,7 @@ alias leoftp='source envify LEO_FTP_USER LEO_FTP_PASS LEO_FTP_URL && lftp -e "op
 alias leoftp_mount='source envify LEO_FTP_USER LEO_FTP_PASS LEO_FTP_URL && open ftp://${LEO_FTP_USER}:${LEO_FTP_PASS}@${LEO_FTP_URL}'
 
 ### AWS / ECR ###
-alias ecr_login_staging='aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin 708505386411.dkr.ecr.eu-west-1.amazonaws.com'
+alias ecr_login_staging='source envify AWS_STAGING_ACCOUNT_ID && aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin "${AWS_STAGING_ACCOUNT_ID}.dkr.ecr.eu-west-1.amazonaws.com"'
 
 ### HASP ###
 alias haspreboot='sudo launchctl unload /Library/LaunchDaemons/com.aladdin.hasplmd.plist && sudo launchctl load /Library/LaunchDaemons/com.aladdin.hasplmd.plist'

@@ -25,7 +25,7 @@ SDKMAN_CONFIG="${HOME}/.sdkman/etc/config"
 #          commit, and core.sshCommand pins an absolute /Users key path.
 # On a Mac both targets already exist with real content, so stow folds instead.
 PORTABLE_PACKAGES=(bash sshrc tmux vim zsh)
-MACOS_ONLY_PACKAGES=(claude git gpg karabiner kerberos lftp maven powershell sdkman ssh)
+MACOS_ONLY_PACKAGES=(claude git gpg karabiner lftp maven powershell sdkman ssh)
 
 VIM_PLUGINS=(
     Glench/Vim-Jinja2-Syntax

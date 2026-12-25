@@ -7,13 +7,13 @@
 <!--		<mirror>-->
 <!--			<id>nexus</id>-->
 <!--			<mirrorOf>*</mirrorOf>-->
-<!--			<url>http://nexus.leonardo.local:9081/repository/maven-public/</url>-->
+<!--			<url>${NEXUS_URL}/repository/maven-public/</url>-->
 <!--		</mirror>-->
 
 		<mirror>
 			<id>reposilite</id>
 			<mirrorOf>*</mirrorOf>
-			<url>http://reposilite.dev.leonardo.local:9082/maven-public/</url>
+			<url>${REPOSILITE_URL}/maven-public/</url>
 		</mirror>
 	</mirrors>
 
@@ -50,7 +50,7 @@
 		<profile>
 			<id>signing</id>
 			<properties>
-				<signing.container>p11#383b9a46a23303f0</signing.container>
+				<signing.container>p11#${SIGNING_PKCS11_ID}</signing.container>
 				<signing.password>${SIGNING_PASSWORD}</signing.password>
 			</properties>
 		</profile>
@@ -60,7 +60,7 @@
 				<repository>
 					<id>nexus.releases</id>
 					<name>Managed Internal Repository</name>
-					<url>http://nexus.leonardo.local:9081/repository/maven-releases/</url>
+					<url>${NEXUS_URL}/repository/maven-releases/</url>
 					<releases>
 						<enabled>true</enabled>
 						<updatePolicy>always</updatePolicy>
@@ -72,7 +72,7 @@
 				<repository>
 					<id>nexus.snapshots</id>
 					<name>Managed Snapshots Repository</name>
-					<url>http://nexus.leonardo.local:9081/repository/maven-snapshots/</url>
+					<url>${NEXUS_URL}/repository/maven-snapshots/</url>
 					<releases>
 						<enabled>false</enabled>
 					</releases>
@@ -84,7 +84,7 @@
 				<repository>
 					<id>nexus</id>
 					<name>Managed Internal Repository</name>
-					<url>http://nexus.leonardo.local:9081/repository/maven-public/</url>
+					<url>${NEXUS_URL}/repository/maven-public/</url>
 					<releases><enabled>true</enabled></releases>
 					<snapshots><enabled>true</enabled></snapshots>
 				</repository>

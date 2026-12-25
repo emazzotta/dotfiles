@@ -1,10 +1,13 @@
 import pytest
 
 API = "https://api.telegram.org"
-DEFAULT_CHAT = "75804618"
+DEFAULT_CHAT = "1001"
 ENVIFY_KEY = "key-from-envify"
 HTTP_MOCK = 'printf "%s\\n" "$@" > "$HTTP_LOG"'
-ENVIFY_MOCK = f'echo "$@" >> "$ENVIFY_LOG"\nexport TELEGRAM_FILE_BOT_KEY={ENVIFY_KEY}'
+ENVIFY_MOCK = (
+    'echo "$@" >> "$ENVIFY_LOG"\n'
+    f'export TELEGRAM_FILE_BOT_KEY={ENVIFY_KEY} TELEGRAM_DEFAULT_CHAT={DEFAULT_CHAT}'
+)
 ENVIFY_FAILS = 'echo "$@" >> "$ENVIFY_LOG"\nreturn 1'
 SENDERS = ["tgf", "tgm", "tgv"]
 UPLOADS = [("tgf", "sendDocument", "document"), ("tgv", "sendVoice", "voice")]
@@ -21,6 +24,7 @@ def telegram(run_cli, tmp_path):
             script, list(args),
             env_extra={
                 "DOTFILESPATH": str(dotfiles), "TELEGRAM_FILE_BOT_KEY": "",
+                "TELEGRAM_DEFAULT_CHAT": "",
                 "HTTP_LOG": str(http_log), "ENVIFY_LOG": str(envify_log),
             },
             mock_bins={"http": HTTP_MOCK, "envify": envify},
@@ -29,6 +33,7 @@ def telegram(run_cli, tmp_path):
     _run.http_args = lambda: http_log.read_text().splitlines()
     _run.called_telegram = http_log.exists
     _run.loaded_a_key = envify_log.exists
+    _run.loads = lambda: envify_log.read_text().splitlines()
     return _run
 
 
@@ -52,8 +57,19 @@ class TestTgm:
         assert f"{API}/botgiven-key/sendMessage" in telegram.http_args()
         assert not telegram.loaded_a_key()
 
-    def should_take_the_key_from_the_dotfiles_env_file_before_envify(self, telegram):
-        (telegram.dotfiles / ".env").write_text("TELEGRAM_FILE_BOT_KEY=key-from-dotenv\n")
+    def should_load_the_default_chat_and_the_key_in_one_call(self, telegram):
+        telegram("tgm", "hello")
+
+        assert telegram.loads() == ["TELEGRAM_DEFAULT_CHAT TELEGRAM_FILE_BOT_KEY"]
+
+    def should_not_load_the_default_chat_when_a_chat_is_named(self, telegram):
+        telegram("tgm", "hello", "42")
+
+        assert telegram.loads() == ["TELEGRAM_FILE_BOT_KEY"]
+
+    def should_take_the_settings_from_the_dotfiles_env_file_before_envify(self, telegram):
+        (telegram.dotfiles / ".env").write_text(
+            f"TELEGRAM_FILE_BOT_KEY=key-from-dotenv\nTELEGRAM_DEFAULT_CHAT={DEFAULT_CHAT}\n")
 
         telegram("tgm", "hello")
 
