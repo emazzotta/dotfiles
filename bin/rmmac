@@ -3,9 +3,12 @@
 set -e
 
 ENV_FILE="${DOTFILESPATH:-$HOME/dotfiles}/.env"
-if [ -f "$ENV_FILE" ]; then
+if [ -z "${BACKUP_DRIVE_LABEL:-}" ] && [ -f "$ENV_FILE" ]; then
+  # A line that fails in someone's .env must not stop superocd
+  set +e
   # shellcheck source=/dev/null
   . "$ENV_FILE"
+  set -e
 fi
 if [ -z "${BACKUP_DRIVE_LABEL:-}" ]; then
   echo "rmmac: set BACKUP_DRIVE_LABEL in $ENV_FILE to clean the backup drive"

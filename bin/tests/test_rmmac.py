@@ -12,3 +12,12 @@ def should_read_the_label_from_the_dotfiles_env_file(run_cli, tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
+
+
+def should_carry_on_when_a_line_in_the_env_file_fails(run_cli, tmp_path):
+    (tmp_path / ".env").write_text('false\nexport BACKUP_DRIVE_LABEL="no-such-drive"\n')
+
+    result = run_cli("rmmac", env_extra={"DOTFILESPATH": str(tmp_path), "BACKUP_DRIVE_LABEL": ""})
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
