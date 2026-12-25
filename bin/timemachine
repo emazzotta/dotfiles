@@ -551,6 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_snapshots_parser(subparsers)
     add_reset_parser(subparsers)
     parser.epilog = describe_commands(subparsers)
+    add_help_parser(parser, subparsers)
     return parser
 
 
@@ -560,7 +561,7 @@ def describe_commands(subparsers: argparse._SubParsersAction) -> str:
 
 
 def add_command(subparsers: argparse._SubParsersAction, name: str, summary: str,
-                details: str) -> argparse.ArgumentParser:
+                details: Optional[str]) -> argparse.ArgumentParser:
     return subparsers.add_parser(
         name, help=summary, description=details,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -609,6 +610,19 @@ def add_reset_parser(subparsers: argparse._SubParsersAction) -> None:
                             "'diskutil listFilesystems' "
                             '(default: %(default)s, case-sensitive APFS)')
     reset.set_defaults(handler=command_reset)
+
+
+def add_help_parser(parser: argparse.ArgumentParser,
+                    subparsers: argparse._SubParsersAction) -> None:
+    def command_help(args: argparse.Namespace) -> int:
+        subparsers.choices.get(args.topic, parser).print_help()
+        return 0
+
+    summary = 'show this help, or the help of one command'
+    help_parser = add_command(subparsers, 'help', summary, None)
+    help_parser.add_argument('topic', nargs='?', metavar='command',
+                             choices=subparsers.choices, help='command to explain')
+    help_parser.set_defaults(handler=command_help)
 
 
 def add_destination_argument(parser: argparse.ArgumentParser) -> None:

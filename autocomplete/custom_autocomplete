@@ -514,10 +514,10 @@ _timemachine()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   sub="${COMP_WORDS[1]}"
+  if [[ -z "${_TIMEMACHINE_COMMANDS}" ]]; then
+    _TIMEMACHINE_COMMANDS=$(timemachine --help 2>/dev/null | sed -n 's/^ *{\(.*\)}$/\1/p' | tr ',' ' ')
+  fi
   if [[ "${COMP_CWORD}" -eq 1 ]]; then
-    if [[ -z "${_TIMEMACHINE_COMMANDS}" ]]; then
-      _TIMEMACHINE_COMMANDS=$(timemachine --help 2>/dev/null | sed -n 's/^ *{\(.*\)}$/\1/p' | tr ',' ' ')
-    fi
     COMPREPLY=($(compgen -W "${_TIMEMACHINE_COMMANDS} --help" -- "${cur}"))
     return 0
   fi
@@ -534,6 +534,7 @@ _timemachine()
         _TIMEMACHINE_DESTINATIONS=$(timemachine --complete destinations 2>/dev/null)
       fi
       _reply_matching <<< "${_TIMEMACHINE_DESTINATIONS}" ;;
+    help) COMPREPLY=($(compgen -W "${_TIMEMACHINE_COMMANDS}" -- "${cur}")) ;;
   esac
 }
 _compadd_lines()

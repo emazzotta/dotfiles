@@ -331,6 +331,13 @@ class TestExternalLists:
 
         assert candidates == ["Backup Disk", "Travel SSD"]
 
+    def should_offer_the_time_machine_commands_as_help_topics(self, complete, mock):
+        mock("timemachine", "[ \"$*\" = '--help' ] && printf '%s\\n' '  {status,prune,help}'")
+
+        candidates = complete("_timemachine", "timemachine", "help", "")
+
+        assert candidates == ["status", "prune", "help"]
+
     def should_offer_only_external_whole_disks_to_flash_disk_with_zeros(self, complete, mock):
         mock("diskutil", f"cat <<'EOF'\n{DISKUTIL_EXTERNAL}EOF")
 

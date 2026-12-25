@@ -618,4 +618,18 @@ class TestHelp:
         overview = run_cli("timemachine", ["--help"]).stdout
 
         assert re.findall(r"^ *\{(.*)\}$", overview, re.MULTILINE) == [
-            ",".join(self.OPTIONS)]
+            ",".join([*self.OPTIONS, "help"])]
+
+    @pytest.mark.parametrize("topic", [[], *([command] for command in OPTIONS)])
+    def should_print_the_same_help_for_the_help_command_as_for_the_flag(
+            self, run_cli, topic):
+        result = run_cli("timemachine", ["help", *topic])
+
+        assert result.returncode == 0
+        assert result.stdout == run_cli("timemachine", [*topic, "--help"]).stdout
+
+    def should_reject_help_for_an_unknown_command(self, run_cli):
+        result = run_cli("timemachine", ["help", "nonsense"])
+
+        assert result.returncode == 2
+        assert "invalid choice: 'nonsense'" in result.stderr
