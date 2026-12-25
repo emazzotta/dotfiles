@@ -27,6 +27,32 @@ SIZE_UNITS: Final = ('B', 'KB', 'MB', 'GB', 'TB')
 DEFAULT_KEEP: Final = 5
 LOCAL_VOLUME: Final = '/'
 
+STATUS_DETAILS: Final = f"""\
+Show space, restorable backups and backup trees of every destination.
+Warns when:
+  - the newest backup is more than {STALE_AFTER.days} days old, or none exists
+  - interrupted or in-progress trees take up space
+  - the volume is at least {FULL_RATIO:.0%} full
+  - at most one backup is left although several were rotated out"""
+PRUNE_DETAILS: Final = """\
+Delete all but the newest backups, and every interrupted or in-progress tree.
+Shows the plan and asks first. Uses sudo. Refuses while a backup runs."""
+SNAPSHOTS_DETAILS: Final = f"""\
+List the local APFS snapshots on {LOCAL_VOLUME}. Deletes them only on request,
+with sudo."""
+RESET_DETAILS: Final = """\
+Erase the destination volume, and with it every backup on it. Uses sudo.
+Always asks you to type the volume name, so it needs a terminal. Afterwards,
+add the disk again under System Settings > General > Time Machine."""
+EXAMPLES: Final = """\
+examples:
+  timemachine                             health of every destination
+  timemachine prune --dry-run             show what prune would delete
+  timemachine prune --keep 3 --local      keep 3, drop local snapshots
+  timemachine prune "Backup Drive" --yes  prune one destination, no questions
+  timemachine snapshots --delete          delete all local snapshots
+  timemachine reset --dry-run             show the erase command"""
+
 
 class CommandError(RuntimeError):
     pass
@@ -516,41 +542,79 @@ def command_reset(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='timemachine',
-        description='Inspect, prune and reset Time Machine backup destinations')
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description='Inspect, prune and reset Time Machine backup destinations.\n'
+                    "Without a command it runs 'status'.")
     subparsers = parser.add_subparsers(dest='command')
+    add_status_parser(subparsers)
+    add_prune_parser(subparsers)
+    add_snapshots_parser(subparsers)
+    add_reset_parser(subparsers)
+    parser.epilog = describe_commands(subparsers)
+    return parser
 
-    status = subparsers.add_parser('status', help='report destination health')
+
+def describe_commands(subparsers: argparse._SubParsersAction) -> str:
+    sections = [command.format_help() for command in subparsers.choices.values()]
+    return "\n".join([*sections, EXAMPLES])
+
+
+def add_command(subparsers: argparse._SubParsersAction, name: str, summary: str,
+                details: str) -> argparse.ArgumentParser:
+    return subparsers.add_parser(
+        name, help=summary, description=details,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+
+
+def add_status_parser(subparsers: argparse._SubParsersAction) -> None:
+    status = add_command(
+        subparsers, 'status', 'report destination health', STATUS_DETAILS)
     status.set_defaults(handler=command_status)
 
-    prune = subparsers.add_parser(
-        'prune', help='delete interrupted trees and backups beyond --keep')
+
+def add_prune_parser(subparsers: argparse._SubParsersAction) -> None:
+    prune = add_command(
+        subparsers, 'prune', 'delete interrupted trees and backups beyond --keep',
+        PRUNE_DETAILS)
     add_destination_argument(prune)
-    prune.add_argument('--keep', type=int, default=DEFAULT_KEEP,
-                       help=f'backups to retain (default: {DEFAULT_KEEP})')
+    prune.add_argument('--keep', type=int, default=DEFAULT_KEEP, metavar='N',
+                       help='newest backups to retain, at least 1 '
+                            '(default: %(default)s)')
     prune.add_argument('--local', action='store_true',
-                       help=f'also delete every local snapshot on {LOCAL_VOLUME}')
-    prune.add_argument('--yes', action='store_true', help='skip the confirmation')
+                       help=f'also delete every local snapshot on {LOCAL_VOLUME} '
+                            '(ignored in a dry run)')
+    prune.add_argument('--yes', action='store_true',
+                       help='skip the confirmations, required without a terminal')
     prune.set_defaults(handler=command_prune)
 
-    snapshots = subparsers.add_parser(
-        'snapshots', help=f'list local APFS snapshots on {LOCAL_VOLUME}')
+
+def add_snapshots_parser(subparsers: argparse._SubParsersAction) -> None:
+    snapshots = add_command(
+        subparsers, 'snapshots', f'list or delete local APFS snapshots on {LOCAL_VOLUME}',
+        SNAPSHOTS_DETAILS)
     snapshots.add_argument('--delete', action='store_true',
-                           help='delete every local snapshot')
-    snapshots.add_argument('--yes', action='store_true', help='skip the confirmation')
+                           help='delete every local snapshot after a confirmation')
+    snapshots.add_argument('--yes', action='store_true',
+                           help='skip the confirmation of --delete')
     snapshots.set_defaults(handler=command_snapshots)
 
-    reset = subparsers.add_parser(
-        'reset', help='erase every backup by erasing the destination volume')
+
+def add_reset_parser(subparsers: argparse._SubParsersAction) -> None:
+    reset = add_command(
+        subparsers, 'reset', 'erase every backup by erasing the destination volume',
+        RESET_DETAILS)
     add_destination_argument(reset)
-    reset.add_argument('--format', default=CASE_SENSITIVE_APFS,
-                       help=f'filesystem personality (default: {CASE_SENSITIVE_APFS})')
+    reset.add_argument('--format', default=CASE_SENSITIVE_APFS, metavar='FILESYSTEM',
+                       help="filesystem for the erased volume, a name from "
+                            "'diskutil listFilesystems' "
+                            '(default: %(default)s, case-sensitive APFS)')
     reset.set_defaults(handler=command_reset)
-    return parser
 
 
 def add_destination_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('destination', nargs='?',
-                        help='destination name when several are configured')
+                        help="destination name as 'timemachine status' shows it, "
+                             'required when several are configured')
     parser.add_argument('--dry-run', action='store_true',
                         help='show the plan, change nothing')
 

@@ -1,4 +1,5 @@
 import argparse
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -586,3 +587,35 @@ class TestExecute:
     def should_raise_a_readable_error_when_a_command_fails(self, mod):
         with pytest.raises(mod.CommandError, match="failed"):
             mod.run("false")
+
+
+class TestHelp:
+    OPTIONS = {
+        "status": {"--help"},
+        "prune": {"--help", "--dry-run", "--keep", "--local", "--yes"},
+        "snapshots": {"--help", "--delete", "--yes"},
+        "reset": {"--help", "--dry-run", "--format"},
+    }
+
+    @pytest.mark.parametrize("command", OPTIONS)
+    def should_show_the_full_help_of_every_command_at_the_top_level(self, run_cli,
+                                                                     command):
+        overview = run_cli("timemachine", ["--help"]).stdout
+
+        details = run_cli("timemachine", [command, "--help"]).stdout
+
+        assert details.strip()
+        assert details in overview
+
+    @pytest.mark.parametrize("command, options", OPTIONS.items())
+    def should_name_only_the_options_of_the_command_so_completion_stays_exact(
+            self, run_cli, command, options):
+        details = run_cli("timemachine", [command, "--help"]).stdout
+
+        assert set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", details)) == options
+
+    def should_list_the_commands_once_in_the_form_completion_reads(self, run_cli):
+        overview = run_cli("timemachine", ["--help"]).stdout
+
+        assert re.findall(r"^ *\{(.*)\}$", overview, re.MULTILINE) == [
+            ",".join(self.OPTIONS)]
