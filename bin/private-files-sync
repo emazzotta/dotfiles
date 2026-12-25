@@ -1,0 +1,122 @@
+#!/bin/bash
+# Keeps the keyguard copies of the private files current, so that setup on a new
+# Mac restores what is there today. It never writes a private file.
+set -uo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=privatefileslib.sh
+source "$BIN_DIR/privatefileslib.sh"
+# shellcheck source=prettyprint
+source "$BIN_DIR/prettyprint"
+
+# Hashes of the versions keyguard holds, never their content.
+STATE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/private-files-sync/hashes"
+
+usage() {
+    cat <<USAGE
+Usage: private-files-sync [-h|--help]
+
+Stores each private file that changed since the last run in keyguard, one
+Touch ID per changed file. The first run reads the stored copies once to
+compare. Silent when nothing changed. superocd runs it.
+
+USAGE
+    pf_list | sed 's/^\([^|]*\)|\(.*\)/  \1  \2/'
+}
+
+file_hash() {
+    shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1
+}
+
+recorded_hash() {
+    [[ -f "$STATE_FILE" ]] || return 0
+    awk -F'|' -v name="$1" '$1 == name { print $2 }' "$STATE_FILE"
+}
+
+record_hash() {
+    local others=""
+    [[ -f "$STATE_FILE" ]] && others="$(grep -v "^$1|" "$STATE_FILE")"
+    mkdir -p "$(dirname "$STATE_FILE")"
+    printf '%s\n' ${others:+"$others"} "$1|$2" >"$STATE_FILE"
+    chmod 600 "$STATE_FILE"
+}
+
+# The value travels on stdin, so it is never in an argument list.
+store() {
+    local name=$1 path=$2 hash=$3 reason
+    if reason=$(envify --set "$name" <"$path" 2>&1 >/dev/null); then
+        record_hash "$name" "$hash"
+        success "private-files-sync: stored $name in keyguard, $path changed"
+    else
+        error "private-files-sync: could not store $name, the next run tries again: ${reason##*$'\n'}"
+        return 1
+    fi
+}
+
+# keyguard drops the whitespace around a value it stores.
+trimmed() {
+    local text=$1
+    text="${text#"${text%%[![:space:]]*}"}"
+    printf '%s' "${text%"${text##*[![:space:]]}"}"
+}
+
+# Without a record nothing says that a file equals its copy, so ask keyguard once.
+compare_unrecorded() {
+    local entry name path names=() failed=0
+    for entry in "$@"; do
+        names+=("${entry%%|*}")
+    done
+    info "private-files-sync: first run for ${names[*]}, comparing with the keyguard copies"
+    unset "${names[@]}"
+    # shellcheck source=/dev/null
+    if ! source envify "${names[@]}" 2>/dev/null; then
+        error "private-files-sync: could not read the keyguard copies, the next run tries again"
+        return 1
+    fi
+    for entry in "$@"; do
+        name=${entry%%|*}
+        path=${entry#*|}
+        if [[ "$(trimmed "${!name:-}")" == "$(trimmed "$(cat "$path")")" ]]; then
+            record_hash "$name" "$(file_hash "$path")"
+        else
+            store "$name" "$path" "$(file_hash "$path")" || failed=1
+        fi
+    done
+    return "$failed"
+}
+
+sync_files() {
+    local name path hash recorded unrecorded=() failed=0
+    while IFS='|' read -r name path <&3; do
+        if [[ ! -s "$path" ]]; then
+            info "private-files-sync: $path is missing or empty, setup restores it"
+            continue
+        fi
+        hash="$(file_hash "$path")"
+        recorded="$(recorded_hash "$name")"
+        if [[ -z "$hash" ]]; then
+            error "private-files-sync: cannot read $path"
+            failed=1
+        elif [[ -z "$recorded" ]]; then
+            unrecorded+=("$name|$path")
+        elif [[ "$hash" != "$recorded" ]]; then
+            store "$name" "$path" "$hash" || failed=1
+        fi
+    done 3< <(pf_list)
+    if [[ ${#unrecorded[@]} -gt 0 ]]; then
+        compare_unrecorded "${unrecorded[@]}" || failed=1
+    fi
+    return "$failed"
+}
+
+main() {
+    case "${1:-}" in
+        -h|--help) usage ;;
+        "") sync_files ;;
+        *) usage >&2; return 2 ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

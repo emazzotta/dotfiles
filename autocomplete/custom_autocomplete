@@ -865,7 +865,7 @@ complete -F _complete_nothing backup_mini_rsync bookmarks_backup cert_viewer_url
   git_squash_commits_last_n gitvid gp gpd gpdd gpgkbimport gpgkeyid gptcopy hsamba imgtovideo \
   import_gpg json_diff kill_unwanted_processes killportlisteners kmtom kw leonardo_password_refresh \
   leonardo_updater leounblock lofi macexec mark mem mpcpwcompress mtokm nocontrib ocd openclipboardlinks \
-  playwright-launch-chrome-claude ports random regextest replace_action_plugin_version \
+  playwright-launch-chrome-claude ports private-files-sync random regextest replace_action_plugin_version \
   rm_build_files rm_eclipse_project_files rm_launch_items rmmac session-convert sizefmt slugify \
   ssl_verify tailscale-toggle-exit-node tgb tgm tgup tldify tmbackup tpage tracks_stats \
   update_github_actions urldecode urlencode urr uuid vimpluginupdate vm vmup wpsh zipsplit

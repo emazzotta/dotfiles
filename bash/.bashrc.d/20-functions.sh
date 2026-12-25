@@ -174,6 +174,7 @@ superocd() {
 _superocd_mac_start() {
     sshkeyadd && \
     git -C "$DOTFILESPATH" pull --rebase --autostash --quiet && \
+    { private-files-sync || true; } && \
     ocd && \
     tmux-agent install && \
     webterminalupdate && \

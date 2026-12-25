@@ -4,6 +4,8 @@ set -e
 
 cd "$(dirname "$0")"
 export DOTFILESPATH="$PWD"
+# shellcheck source=bin/privatefileslib.sh
+source "$DOTFILESPATH/bin/privatefileslib.sh"
 
 echo() { printf "\n\033[36m%s\033[0m\n" "$*"; }
 
@@ -41,31 +43,6 @@ install_local_cask() {
     mkdir -p "$tap_repo/Casks"
     /bin/cp "$cask_file" "$tap_repo/Casks/$cask_name.rb"
     brew install --cask "local/casks/$cask_name"
-}
-
-restore_file() {
-    local target=$1 content=$2 as=()
-    [[ "$target" == /etc/* ]] && as=(sudo)
-    [[ -e "$target" ]] && return 0
-    ${as[@]+"${as[@]}"} rm -f "$target"
-    ${as[@]+"${as[@]}"} mkdir -p "$(dirname "$target")"
-    printf '%s\n' "$content" | ${as[@]+"${as[@]}"} tee "$target" >/dev/null
-}
-
-# Private hosts stay out of this public repo. Keyguard holds a copy of each file.
-restore_private_files() {
-    local ssh_hosts="$HOME/.ssh/config.d/50-private.conf" resolver=/etc/resolver/leonardo.local
-    local krb5="$HOME/.krb5.conf" module="$DOTFILESPATH/powershell/.config/powershell/modules/Private.ps1"
-    [[ -e "$ssh_hosts" && -e "$resolver" && -e "$krb5" && -e "$module" ]] && return 0
-    # shellcheck source=/dev/null
-    if ! source "$DOTFILESPATH/bin/envify" PRIVATE_SSH_CONFIG PRIVATE_RESOLVER_LEONARDO PRIVATE_KRB5_CONF PRIVATE_POWERSHELL; then
-        echo "Warning: private host files not restored"
-        return 0
-    fi
-    restore_file "$ssh_hosts" "$PRIVATE_SSH_CONFIG"
-    restore_file "$resolver" "$PRIVATE_RESOLVER_LEONARDO"
-    restore_file "$krb5" "$PRIVATE_KRB5_CONF"
-    restore_file "$module" "$PRIVATE_POWERSHELL"
 }
 
 OS="$(uname -s)"
@@ -120,7 +97,7 @@ bash -c "source '$HOME/.sdkman/bin/sdkman-init.sh' && sdk default java 21.0.8-te
 echo "Setting up dotfiles and shell runtimes"
 run_if_exists ./stowsetup && source "$HOME/.bashrc"
 if $IS_MAC; then
-  restore_private_files
+  pf_restore
 fi
 
 echo "Installing Node packages"
