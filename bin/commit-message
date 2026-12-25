@@ -10,14 +10,11 @@ from __future__ import annotations
 
 import argparse
 import re
-import shutil
 import sys
-import tempfile
-from pathlib import Path
-from subprocess import SubprocessError, run
 from typing import Final
 
-MODEL: Final = "sonnet"
+from claude_print import ask_claude
+
 # The terminal ends the command after 60 s; giving up first leaves no orphaned model call.
 TIMEOUT_SECONDS: Final = 55
 NO_DIFF_EXIT: Final = 2
@@ -33,11 +30,6 @@ Write the git commit message for the diff on stdin.
 """
 
 
-def claude() -> str:
-    """The SSH session has the system PATH only, where the installer's link is not."""
-    return shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
-
-
 def prompt_for(title: str | None) -> str:
     return PROMPT + (f"The coding session that made the change is titled: {title}\n" if title else "")
 
@@ -51,20 +43,8 @@ def cleaned(reply: str) -> str:
 
 
 def write_message(diff: str, title: str | None) -> str | None:
-    command = [
-        claude(), "-p", prompt_for(title), "--model", MODEL, "--tools", "",
-        "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
-        "--no-session-persistence", "--output-format", "text",
-    ]
-    # An empty working directory keeps the repository's CLAUDE.md out of the model's context.
-    with tempfile.TemporaryDirectory() as scratch:
-        try:
-            result = run(command, input=diff, cwd=scratch, capture_output=True, text=True,
-                         timeout=TIMEOUT_SECONDS, check=False)
-        except (SubprocessError, OSError):
-            return None
-    message = cleaned(result.stdout) if result.returncode == 0 else ""
-    return message or None
+    reply = ask_claude(prompt_for(title), diff, TIMEOUT_SECONDS)
+    return (cleaned(reply) if reply is not None else "") or None
 
 
 def main() -> int:

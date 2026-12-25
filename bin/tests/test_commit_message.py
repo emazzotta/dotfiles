@@ -69,6 +69,6 @@ class TestCommitMessage:
             limits.append(timeout)
             raise subprocess.TimeoutExpired("claude", timeout)
 
-        monkeypatch.setattr(commit_message, "run", late)
+        monkeypatch.setattr("claude_print.run", late)
 
         assert (commit_message.write_message(DIFF, None), limits) == (None, [55])
