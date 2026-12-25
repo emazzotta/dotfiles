@@ -79,3 +79,11 @@ class TestParallelRsync:
         assert exit_.value.code == 1
         assert "All rsync processes completed" not in output.out
         assert f"{drive.source}Music" in output.err
+
+
+def test_should_stop_before_listing_drives_when_no_label_is_set(mini_rsync, monkeypatch):
+    monkeypatch.setattr(mini_rsync, "SOURCE_DRIVE", "")
+    monkeypatch.setattr(mini_rsync, "get_available_targets", lambda: pytest.fail("listed drives"))
+
+    with pytest.raises(SystemExit):
+        mini_rsync.main()

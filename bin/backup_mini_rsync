@@ -11,7 +11,7 @@ import scriptlog as logger
 
 
 VOLUMES_PATH = "/Volumes"
-SOURCE_DRIVE = "SanDisk_1TB"
+SOURCE_DRIVE = os.environ.get("BACKUP_DRIVE_LABEL", "")
 MAGIC_FOLDERS_TO_KEEP_DRILLING_FOR_SUBFOLDERS = ["Backup", "Google_Drive"]
 
 EXCLUDE_DRIVES = [
@@ -183,6 +183,9 @@ def process_backup_command_choice(source, target):
 
 
 def main():
+    if not SOURCE_DRIVE:
+        logger.error("Set BACKUP_DRIVE_LABEL in ~/dotfiles/.env and open a new shell")
+        sys.exit(1)
     source = join(VOLUMES_PATH, SOURCE_DRIVE) + '/'
     targets = get_available_targets()
     display_space_details(source, SOURCE_DRIVE)
