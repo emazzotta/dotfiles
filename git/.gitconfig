@@ -29,6 +29,9 @@
 	ui = true
 [commit]
 	gpgsign = true
+[hook "secret-scan"]
+	event = pre-commit
+	command = "PATH=\"$PATH:/opt/homebrew/bin\" gitleaks git --pre-commit --staged --redact --verbose --no-banner --log-level=error || { echo 'secret-scan: commit stopped. Not a secret: put gitleaks:allow on the line, or the fingerprint in .gitleaksignore. Skip once: git commit --no-verify' >&2; exit 1; }"
 [color "diff-highlight"]
 	oldNormal = red bold
 	oldHighlight = red bold 52
