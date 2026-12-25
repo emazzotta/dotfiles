@@ -11,8 +11,9 @@ usage() {
     cat <<USAGE
 Usage: $(basename "$0") [max_copies]
 
-Copy each password database into the backup folder under a timestamped name
-and keep the newest max_copies of each (default: $DEFAULT_MAX_COPIES).
+Copy each password database that changed since its last copy into the backup
+folder under a timestamped name, and keep the newest max_copies of each
+(default: $DEFAULT_MAX_COPIES).
 A source that is not there, such as one on an unmounted share, is skipped.
 
 Set in $ENV_FILE:
@@ -58,6 +59,16 @@ require_distinct_names() {
     fi
 }
 
+find_copies() {
+    # shellcheck disable=SC2206
+    copies=("$KEEPASS_BACKUP_DIR/$stem"_${DATE_GLOB}_${TIME_GLOB}"$extension")
+}
+
+is_unchanged() {
+    find_copies
+    diff -rq -x .DS_Store "$1" "${copies[${#copies[@]} - 1]}" >/dev/null 2>&1
+}
+
 copy_source() {
     partial="$KEEPASS_BACKUP_DIR/.partial_${1##*/}"
     /bin/rm -rf "$partial"
@@ -66,9 +77,8 @@ copy_source() {
 }
 
 prune_copies() {
-    local copies index
-    # shellcheck disable=SC2206
-    copies=("$KEEPASS_BACKUP_DIR/$stem"_${DATE_GLOB}_${TIME_GLOB}"$extension")
+    local index
+    find_copies
     for ((index = 0; index < ${#copies[@]} - max_copies; index++)); do
         /bin/rm -rf "${copies[index]}"
     done
@@ -98,19 +108,23 @@ main() {
     timestamp=$(date +%Y%m%d_%H%M%S)
     partial=""
     trap '[ -z "$partial" ] || /bin/rm -rf "$partial"' EXIT
-    local copied=0
+    local present=0
     for source in "${sources[@]}"; do
         if [ ! -e "$source" ]; then
             echo "Skipped, not there: $source"
             continue
         fi
         split_name "$source"
+        present=$((present + 1))
+        if is_unchanged "$source"; then
+            echo "Unchanged: ${source##*/}"
+            continue
+        fi
         copy_source "$source"
         prune_copies
-        copied=$((copied + 1))
         echo "Backed up: ${source##*/}"
     done
-    [ "$copied" -gt 0 ] || fail "none of the sources is there"
+    [ "$present" -gt 0 ] || fail "none of the sources is there"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

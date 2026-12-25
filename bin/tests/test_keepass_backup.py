@@ -51,8 +51,8 @@ def should_keep_the_newest_ten_copies_of_each_source(backup, tmp_path):
     database = make_file(tmp_path / "db.kdbx")
     store = make_file(tmp_path / "store" / "a.age").parent
     for day in range(10, 22):
-        make_file(backup.target / f"db_202001{day}_120000.kdbx")
-        make_file(backup.target / f"store_202001{day}_120000" / "a.age")
+        make_file(backup.target / f"db_202001{day}_120000.kdbx", "old")
+        make_file(backup.target / f"store_202001{day}_120000" / "a.age", "old")
 
     result = backup(database, store)
 
@@ -62,6 +62,32 @@ def should_keep_the_newest_ten_copies_of_each_source(backup, tmp_path):
         copies = [name for name in kept if name.startswith(prefix)]
         assert len(copies) == 10
         assert copies[0].startswith(f"{prefix}20200113")
+
+
+def should_skip_a_source_that_equals_its_newest_copy(backup, tmp_path):
+    database = make_file(tmp_path / "db.kdbx")
+    store = make_file(tmp_path / "store" / "a.age").parent
+    make_file(store / ".DS_Store")
+    copies = ["db_20200101_120000.kdbx", "store_20200101_120000"]
+    make_file(backup.target / copies[0])
+    make_file(backup.target / copies[1] / "a.age")
+
+    result = backup(database, store)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("Unchanged") == 2
+    assert names(backup.target) == copies
+
+
+def should_copy_a_source_that_only_equals_an_older_copy(backup, tmp_path):
+    database = make_file(tmp_path / "db.kdbx")
+    make_file(backup.target / "db_20200101_120000.kdbx")
+    make_file(backup.target / "db_20200102_120000.kdbx", "newer")
+
+    result = backup(database)
+
+    assert result.returncode == 0, result.stderr
+    assert len(names(backup.target)) == 3
 
 
 def should_leave_other_files_in_the_backup_folder_alone(backup, tmp_path):
@@ -107,7 +133,7 @@ def should_refuse_two_sources_with_the_same_name(backup, tmp_path):
 
 def should_keep_old_copies_and_leave_no_partial_when_the_copy_fails(backup, tmp_path):
     store = make_file(tmp_path / "store" / "a.age").parent
-    make_file(backup.target / "store_20200101_120000" / "a.age")
+    make_file(backup.target / "store_20200101_120000" / "a.age", "old")
     backup.target.chmod(0o500)
     try:
         result = backup(store, args=["1"])
