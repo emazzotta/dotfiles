@@ -24,6 +24,9 @@ keyguard on the Mac or the dev box's unlock client. The terminal pastes the text
 and the Claude Code session checks the token with `owner-message verify` before it takes the text
 as the owner's words.
 
+`fleet car off` switches the terminal's car connector off, so that the car can neither read nor send.
+It works through either terminal. There is no `on`: the terminal takes that from the owner only.
+
 WEB_TERMINAL_URL names the terminal: http://localhost:8122 by default,
 http://host.docker.internal:8122 inside a container, and on the dev box (/opt/unlock exists)
 its in-cluster Service http://web-terminal.web-terminal.svc.cluster.local, whose terminal
@@ -94,6 +97,7 @@ HTTP_CONFLICT: Final = 409
 AGENTS: Final = ("claude", "opencode", "agy")
 OWNER_CHECKING_AGENT: Final = "claude"
 NO_OWNER_INPUT: Final = "the terminal takes no owner messages: it needs web-terminal fd5e2fd or later with KEYGUARD_OWNER_PUBLIC_KEY"
+NO_CAR_CONNECTOR: Final = "the terminal has no car connector, so there is nothing to switch off"
 EFFORTS: Final = ("low", "medium", "high", "xhigh", "max")
 
 Session = Dict[str, Any]
@@ -480,6 +484,15 @@ def run_master(api: Api, args: argparse.Namespace) -> None:
     print(f"{'marked' if on else 'unmarked'} {describe(marked)}")
 
 
+def run_car(api: Api, args: argparse.Namespace) -> None:
+    switched = api.call("POST", "/car/switch", {"state": args.state})
+    if switched.status == HTTP_NOT_FOUND:
+        raise FleetError(NO_CAR_CONNECTOR)
+    if switched.status >= HTTP_BAD_REQUEST:
+        raise FleetError(f"{switched.status}: {error_of(switched)}")
+    print(f"the car connector is {switched.body['state']}")
+
+
 @dataclass(frozen=True)
 class Limits:
     stuck_after_s: float
@@ -643,6 +656,9 @@ def parser() -> argparse.ArgumentParser:
     master.add_argument("state", choices=("on", "off"))
     master.add_argument("--session", help=f"another session than ${SESSION_ID_NAME}")
     master.set_defaults(run=run_master)
+    car = commands.add_parser("car", help="switch the car connector off; only the owner switches it on")
+    car.add_argument("state", choices=("off",))
+    car.set_defaults(run=run_car)
     watch = commands.add_parser("watch", help="print a line each time a session starts, ends, changes status or seems stuck")
     watch.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL_S, help="seconds between looks")
     watch.add_argument("--stuck-after", type=float, default=DEFAULT_STUCK_AFTER_MIN, help="minutes busy before a session counts as stuck")
