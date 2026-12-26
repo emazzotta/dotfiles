@@ -25,7 +25,7 @@ and the Claude Code session checks the token with `owner-message verify` before 
 as the owner's words.
 
 `fleet car off` switches the terminal's car connector off, so that the car can neither read nor send.
-It works through either terminal. There is no `on`: the terminal takes that from the owner only.
+It works through either terminal once that one is linked. There is no `on`: the terminal takes that from the owner only.
 
 WEB_TERMINAL_URL names the terminal: http://localhost:8122 by default,
 http://host.docker.internal:8122 inside a container, and on the dev box (/opt/unlock exists)
@@ -97,7 +97,8 @@ HTTP_CONFLICT: Final = 409
 AGENTS: Final = ("claude", "opencode", "agy")
 OWNER_CHECKING_AGENT: Final = "claude"
 NO_OWNER_INPUT: Final = "the terminal takes no owner messages: it needs web-terminal fd5e2fd or later with KEYGUARD_OWNER_PUBLIC_KEY"
-NO_CAR_CONNECTOR: Final = "the terminal has no car connector, so there is nothing to switch off"
+CAR_NOT_SWITCHED: Final = "the car connector was not switched off and may still be on"
+NO_CAR_CONNECTOR: Final = "this terminal has none, or is too old for one: try the other terminal"
 EFFORTS: Final = ("low", "medium", "high", "xhigh", "max")
 
 Session = Dict[str, Any]
@@ -487,10 +488,12 @@ def run_master(api: Api, args: argparse.Namespace) -> None:
 def run_car(api: Api, args: argparse.Namespace) -> None:
     switched = api.call("POST", "/car/switch", {"state": args.state})
     if switched.status == HTTP_NOT_FOUND:
-        raise FleetError(NO_CAR_CONNECTOR)
+        raise FleetError(f"{CAR_NOT_SWITCHED}: {NO_CAR_CONNECTOR}")
     if switched.status >= HTTP_BAD_REQUEST:
-        raise FleetError(f"{switched.status}: {error_of(switched)}")
-    print(f"the car connector is {switched.body['state']}")
+        raise FleetError(f"{CAR_NOT_SWITCHED}: {switched.status}: {error_of(switched)}")
+    if not isinstance(switched.body, dict) or switched.body.get("state") != args.state:
+        raise FleetError(f"{CAR_NOT_SWITCHED}: the terminal did not confirm it")
+    print(f"the car connector is {args.state}")
 
 
 @dataclass(frozen=True)

@@ -753,17 +753,19 @@ class TestCar:
 
         assert (stopped.value.code, connected) == (2, [])
 
-    @pytest.mark.parametrize("status,error,said", [
-        (404, "Not found.", "the terminal has no car connector, so there is nothing to switch off"),
-        (403, "no-right", "403: no-right"),
-        (502, "box-down", "502: box-down"),
+    @pytest.mark.parametrize("status,body,said", [
+        (404, {"error": "Not found."}, "this terminal has none, or is too old for one: try the other terminal"),
+        (403, {"error": "no-right"}, "403: no-right"),
+        (502, {"error": "box-down"}, "502: box-down"),
+        (200, {"state": "read"}, "the terminal did not confirm it"),
+        (200, "<html>login</html>", "the terminal did not confirm it"),
     ])
-    def should_never_claim_off_when_the_terminal_did_not_switch(self, fleet, stub, capsys, status, error, said):
-        api = stub({("POST", "/car/switch"): (status, {"error": error})})
+    def should_never_claim_off_when_the_terminal_did_not_switch(self, fleet, stub, capsys, status, body, said):
+        api = stub({("POST", "/car/switch"): (status, body)})
 
         code = fleet.main(["car", "off"], lambda: api)
 
-        assert (code, *capsys.readouterr()) == (1, "", f"fleet: {said}\n")
+        assert (code, *capsys.readouterr()) == (1, "", f"fleet: the car connector was not switched off and may still be on: {said}\n")
 
 
 class TestCli:
