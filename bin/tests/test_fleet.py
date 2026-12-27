@@ -735,16 +735,16 @@ class TestOwnerToken:
             fleet.owner_token("yes", session(box="devbox"), lambda path: str(path) == "/opt/unlock")
 
 
-class TestCar:
+class TestConnector:
     def should_switch_the_connector_off_and_say_so(self, fleet, stub, capsys):
-        api = stub({("POST", "/car/switch"): (200, {"state": "off", "sendUntil": None})})
+        api = stub({("POST", "/connector/switch"): (200, {"state": "off", "sendUntil": None})})
 
-        code = fleet.main(["car", "off"], lambda: api)
+        code = fleet.main(["connector", "off"], lambda: api)
 
         assert (code, api.calls, capsys.readouterr().out) == (
-            0, [("POST", "/car/switch", {"state": "off"})], "the car connector is off\n")
+            0, [("POST", "/connector/switch", {"state": "off"})], "the connector is off\n")
 
-    @pytest.mark.parametrize("argv", [["car", "on"], ["car", "read"], ["car", "send"], ["car"], ["car", "off", "--hours", "12"]])
+    @pytest.mark.parametrize("argv", [["connector", "on"], ["connector", "read"], ["connector", "send"], ["connector"], ["connector", "off", "--hours", "12"]])
     def should_turn_nothing_on(self, fleet, argv):
         connected = []
 
@@ -761,11 +761,11 @@ class TestCar:
         (200, "<html>login</html>", "the terminal did not confirm it"),
     ])
     def should_never_claim_off_when_the_terminal_did_not_switch(self, fleet, stub, capsys, status, body, said):
-        api = stub({("POST", "/car/switch"): (status, body)})
+        api = stub({("POST", "/connector/switch"): (status, body)})
 
-        code = fleet.main(["car", "off"], lambda: api)
+        code = fleet.main(["connector", "off"], lambda: api)
 
-        assert (code, *capsys.readouterr()) == (1, "", f"fleet: the car connector was not switched off and may still be on: {said}\n")
+        assert (code, *capsys.readouterr()) == (1, "", f"fleet: the connector was not switched off and may still be on: {said}\n")
 
 
 class TestCli:
