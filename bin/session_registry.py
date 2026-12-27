@@ -2,7 +2,8 @@
 
 Every running cl holds an exclusive lock on its record and deletes the record when the
 session ends on purpose. The kernel drops the lock however cl dies, so a record nobody
-holds belongs to a session that was interrupted.
+holds belongs to a session that was interrupted, unless the session runs again since:
+resumed by another cl, or by a claude started without cl, as web-terminal does on the devbox.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ LAUNCHER: Final = "cl"
 FOLLOW_INTERVAL: Final = timedelta(seconds=2)
 CLOCK_SKEW: Final = timedelta(seconds=30)
 TMUX_TIMEOUT_SECONDS: Final = 5
+PS_TIMEOUT_SECONDS: Final = 5
 DOCKER_TIMEOUT_SECONDS: Final = 5
 TMUX_EXIT_GRACE: Final = timedelta(seconds=1)
 TMUX_POLL_INTERVAL: Final = timedelta(milliseconds=100)
@@ -35,6 +37,7 @@ FALLBACK_TMUX_SESSION: Final = "main"
 STATE_DIR: Final = Path.home() / ".local" / "state" / LAUNCHER
 REGISTRY_DIR: Final = STATE_DIR / "sessions"
 SIGNAL_EXIT_BASE: Final = 128
+PS_START_FORMAT: Final = "%a %b %d %H:%M:%S %Y"
 AGY_LOCK_SCRIPT: Final = (
     "pid=$(ps -A -o pid= -o comm= 2>/dev/null"
     " | awk '{ name = $2; sub(/.*\\//, \"\", name); if (name == \"agy\") { print $1; exit } }');"
@@ -452,6 +455,7 @@ class _Claim:
         return cls(path, handle)
 
     def record(self) -> SessionRecord | None:
+        self.handle.seek(0)
         try:
             return SessionRecord.from_json(self.handle.read())
         except (ValueError, KeyError, TypeError):
@@ -461,6 +465,51 @@ class _Claim:
         if discard:
             self.path.unlink(missing_ok=True)
         self.handle.close()
+
+
+def _process_start(pid: int) -> datetime | None:
+    try:
+        result = run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            check=True, capture_output=True, text=True, timeout=PS_TIMEOUT_SECONDS, env={**os.environ, "LC_ALL": "C"},
+        )
+        return datetime.strptime(result.stdout.strip(), PS_START_FORMAT).astimezone()
+    except (OSError, SubprocessError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class _RunningSessions:
+    """The sessions that run now, each with the start of its newest cl, and the pid files of the claude processes."""
+
+    started: dict[UUID, datetime]
+    process_files: tuple[tuple[int, _ProcessState], ...]
+
+    @classmethod
+    def read(cls, directory: Path, processes: Path) -> _RunningSessions:
+        started: dict[UUID, datetime] = {}
+        for _, record in running(directory):
+            if record.session_id is not None:
+                started[record.session_id] = max(record.started_at, started.get(record.session_id, record.started_at))
+        states = ((path.stem, _read_process_state(path)) for path in processes.glob("*.json"))
+        return cls(started, tuple((int(pid), state) for pid, state in states if pid.isdecimal() and state))
+
+    def resumed(self, record: SessionRecord) -> bool:
+        """Another cl that counts holds a record for a moment too, so only a newer record than this one tells of a resume."""
+        if record.session_id is None:
+            return False
+        started = self.started.get(record.session_id)
+        return (started is not None and started > record.started_at) or self._has_process(record.session_id)
+
+    def _has_process(self, session_id: UUID) -> bool:
+        """A restart leaves pid files behind and hands their pids out again, so the process must have started when the file says."""
+        for pid, state in self.process_files:
+            if state.session_id != session_id:
+                continue
+            start = _process_start(pid)
+            if start is not None and abs(start - state.started_at) <= CLOCK_SKEW:
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -480,7 +529,7 @@ class Registry:
             return UNTRACKED
 
     def count_interrupted(self) -> int:
-        """How many sessions restore would reopen, leaving every record in place."""
+        """How many sessions restore would reopen, leaving the record of each in place."""
         count = 0
         for claim in self._claims():
             record = claim.record()
@@ -518,7 +567,17 @@ class Registry:
         return True
 
     def _claims(self) -> list[_Claim]:
-        return [claim for claim in map(_Claim.take, sorted(self.directory.glob("*.json"))) if claim]
+        """The records nobody holds, without those of sessions that run again, which it drops."""
+        running_now = _RunningSessions.read(self.directory, self.claude_processes)
+        claims = []
+        for claim in filter(None, map(_Claim.take, sorted(self.directory.glob("*.json")))):
+            record = claim.record()
+            if record is not None and running_now.resumed(record):
+                claim.release(discard=True)
+                remove_run_files(record)
+            else:
+                claims.append(claim)
+        return claims
 
     def _resumable(self, record: SessionRecord) -> bool:
         """A session killed before its first prompt left no transcript to resume."""

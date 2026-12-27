@@ -101,6 +101,11 @@ def write_process_file(directory: Path, pid: int, session_id: UUID, started: dat
     (directory / f"{pid}.json").write_text(json.dumps(payload))
 
 
+def process_start(pid: int) -> datetime:
+    started = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], check=True, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    return datetime.strptime(started.stdout.strip(), "%a %b %d %H:%M:%S %Y").astimezone()
+
+
 def write_transcript(registry, session_id: UUID) -> None:
     registry.transcripts.mkdir(parents=True, exist_ok=True)
     (registry.transcripts / f"{session_id}.jsonl").write_text("{}\n")
@@ -456,6 +461,55 @@ class TestRestore:
         assert len(records_in(registry)) == 2
         assert registry.restore() == 0
         assert len(tmux_calls) == 3
+
+    @pytest.mark.parametrize("act", ["count_interrupted", "restore"])
+    def test_should_forget_an_interrupted_session_that_a_later_cl_runs_again(self, registry, make_record, tmux_calls, act):
+        write_transcript(registry, FIRST_ID)
+        self.interrupt(registry, make_record())
+
+        with registry.track(make_record(started_at=STARTED + timedelta(hours=1))):
+            assert getattr(registry, act)() == 0
+            assert len(records_in(registry)) == 1
+
+        assert registry.count_interrupted() == 0
+        assert not tmux_calls
+
+    def test_should_forget_an_interrupted_session_that_claude_runs_again_without_cl(self, registry, make_record, tmux_calls):
+        write_transcript(registry, FIRST_ID)
+        self.interrupt(registry, make_record())
+        write_process_file(registry.claude_processes, os.getpid(), FIRST_ID, process_start(os.getpid()))
+
+        assert registry.count_interrupted() == 0
+
+        assert not records_in(registry)
+
+    def test_should_keep_a_session_whose_pid_another_process_took_after_a_restart(self, registry, make_record, tmux_calls):
+        write_transcript(registry, FIRST_ID)
+        self.interrupt(registry, make_record())
+        write_process_file(registry.claude_processes, os.getpid(), FIRST_ID, process_start(os.getpid()) - timedelta(days=1))
+
+        assert registry.count_interrupted() == 1
+
+    def test_should_keep_a_session_whose_process_is_gone(self, registry, make_record, tmux_calls):
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        write_transcript(registry, FIRST_ID)
+        self.interrupt(registry, make_record())
+        write_process_file(registry.claude_processes, ended.pid, FIRST_ID, datetime.now(timezone.utc))
+
+        assert registry.count_interrupted() == 1
+
+    def test_should_keep_a_record_that_another_cl_only_counts_at_the_same_time(self, registry, registry_module, make_record, tmux_calls):
+        write_transcript(registry, FIRST_ID)
+        self.interrupt(registry, make_record())
+        self.interrupt(registry, make_record(started_at=STARTED + timedelta(hours=1)))
+        newest = max(registry.directory.glob("*.json"), key=lambda path: json.loads(path.read_text())["startedAt"])
+
+        counting_elsewhere = registry_module._Claim.take(newest)
+        registry.count_interrupted()
+        counting_elsewhere.release(discard=False)
+
+        assert registry.count_interrupted() == 1
 
     def test_should_keep_the_record_when_tmux_fails(self, registry, registry_module, make_record, monkeypatch):
         def broken_tmux(*_args):
