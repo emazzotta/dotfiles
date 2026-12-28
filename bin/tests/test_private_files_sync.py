@@ -10,10 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 BIN_DIR = Path(__file__).parent.parent
-SSH, RESOLVER, KRB5, POWERSHELL, DOTENV = (
-    "PRIVATE_SSH_CONFIG", "PRIVATE_RESOLVER_LEONARDO", "PRIVATE_KRB5_CONF", "PRIVATE_POWERSHELL",
-    "PRIVATE_DOTFILES_ENV")
-ALL_NAMES = " ".join((SSH, RESOLVER, KRB5, POWERSHELL, DOTENV))
+SSH, KRB5, POWERSHELL, DOTENV = (
+    "PRIVATE_SSH_CONFIG", "PRIVATE_KRB5_CONF", "PRIVATE_POWERSHELL", "PRIVATE_DOTFILES_ENV")
+ALL_NAMES = " ".join((SSH, KRB5, POWERSHELL, DOTENV))
 TRICKY = 'Host alpha\n  HostName "a b"\n  RemoteCommand echo $HOME \\n\n'
 
 # Stands in for envify and the keyguard behind it: sourced to read, run to store.
@@ -42,15 +41,14 @@ done
 
 @pytest.fixture
 def mac(tmp_path, run_cli):
-    home, keyguard, resolver_dir = tmp_path / "home", tmp_path / "keyguard", tmp_path / "resolver"
+    home, keyguard = tmp_path / "home", tmp_path / "keyguard"
     files = {
         SSH: home / ".ssh" / "config.d" / "50-private.conf",
-        RESOLVER: resolver_dir / "leonardo.local",
         KRB5: home / ".krb5.conf",
         POWERSHELL: home / "dotfiles" / "powershell" / ".config" / "powershell" / "modules" / "Private.ps1",
         DOTENV: home / "dotfiles" / ".env",
     }
-    env = {"HOME": str(home), "DOTFILESPATH": str(home / "dotfiles"), "PRIVATE_RESOLVER_DIR": str(resolver_dir),
+    env = {"HOME": str(home), "DOTFILESPATH": str(home / "dotfiles"),
            "XDG_STATE_HOME": str(home / "state"), "FAKE_KEYGUARD": str(keyguard)}
     keyguard.mkdir()
     for name, path in files.items():
@@ -120,7 +118,7 @@ def should_store_a_file_without_a_copy_and_compare_the_others_on_a_first_run(mac
     result = mac.sync()
 
     assert result.returncode == 0, result.stderr
-    assert mac.calls() == ["list", f"--set {DOTENV}", f"get {SSH} {RESOLVER} {KRB5} {POWERSHELL}"]
+    assert mac.calls() == ["list", f"--set {DOTENV}", f"get {SSH} {KRB5} {POWERSHELL}"]
     assert recorded(mac) == {name: sha256(path) for name, path in mac.files.items()}
 
 
@@ -196,7 +194,7 @@ def should_restore_missing_and_empty_files_and_leave_the_others(mac, tmp_path):
     mac.files[SSH].unlink()
     mac.files[DOTENV].unlink()
     mac.files[KRB5].write_text("")
-    mac.files[RESOLVER].write_text("edited here\n")
+    mac.files[POWERSHELL].write_text("edited here\n")
 
     result = subprocess.run(["/bin/bash", "-c", 'set -e; source "$1/privatefileslib.sh"; pf_restore', "_", str(BIN_DIR)],
                             capture_output=True, text=True, env={**os.environ, **mac.env})
@@ -205,7 +203,7 @@ def should_restore_missing_and_empty_files_and_leave_the_others(mac, tmp_path):
     assert mac.files[SSH].read_text() == f"content of {SSH}\n"
     assert mac.files[KRB5].read_text() == f"content of {KRB5}\n"
     assert mac.files[DOTENV].read_text() == f"content of {DOTENV}\n"
-    assert mac.files[RESOLVER].read_text() == "edited here\n"
+    assert mac.files[POWERSHELL].read_text() == "edited here\n"
 
 
 def should_not_stop_superocd_when_the_sync_fails(tmp_path):
