@@ -1,5 +1,5 @@
 {
-  "cleanupPeriodDays": 365,
+  "cleanupPeriodDays": 36500,
   "syncClaudeAiSkills": false,
   "skillListingBudgetFraction": 0.025,
   "env": {
