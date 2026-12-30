@@ -102,6 +102,11 @@ function kc {
     echo "Switched context to $1"
 }
 
+function leoprops {
+    local version="${1:-26}"
+    vi "$HOME/.leonardo/$version/LEONARDO_$version.props"
+}
+
 gco() {
     local checkout
     if [ $# -eq 1 ] && checkout=$(_gco_hop_target "$1"); then
