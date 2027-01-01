@@ -283,7 +283,7 @@
       "effortLevel": "xhigh"
     },
     "claude-opus-5-6": {
-      "effortLevel": "medium"
+      "effortLevel": "high"
     }
   },
   "autoCompactWindow": 300000,
